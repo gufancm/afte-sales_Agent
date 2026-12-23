@@ -14,33 +14,7 @@ os.environ["APP_ENV"] = "test"
 os.environ["DATABASE_URL"] = "memory://"
 os.environ["LLM_MODEL"] = ""
 
-from app.domain.enums import Action, Intent, SlotSource  # noqa: E402
-from app.domain.schemas import ActionPlan, ActionProposal, ExtractedSlots, IntentResult, SlotSources  # noqa: E402
-
-
-class StubLLM:
-    """按 schema 返回固定结构化结果，替代真实模型。"""
-
-    async def structured(self, *, messages, schema_model, prompt_version, temperature=0.0):
-        if schema_model is IntentResult:
-            return (
-                IntentResult(
-                    intent=Intent.REFUND_ONLY, confidence=0.95,
-                    slots=ExtractedSlots(order_id="o_1002", reason_code="DAMAGED", quantity=1),
-                    slot_sources=SlotSources(order_id=SlotSource.USER_STATED, sku_id=None, order_line_id=None,
-                                             waybill_no=None, reason_code=SlotSource.USER_STATED,
-                                             requested_amount_minor=None, quantity=SlotSource.USER_STATED,
-                                             product_category=None),
-                ),
-                {"request_hash": "sha256:x", "response_hash": "sha256:y", "usage": {"prompt_tokens": 100, "completion_tokens": 50}},
-            )
-        return (
-            ActionPlan(order_id="o_1002",
-                       actions=[ActionProposal(action=Action.REQUEST_REFUND_ONLY, order_id="o_1002",
-                                               sku_ids=["sku_a1"], reason_code="DAMAGED")],
-                       rationale="政策允许仅退款"),
-            {"request_hash": "sha256:x", "response_hash": "sha256:y", "usage": {"prompt_tokens": 80, "completion_tokens": 40}},
-        )
+from scripts.verify_db_saga import StubLLM  # noqa: E402
 
 
 def api_smoke() -> None:
@@ -74,20 +48,22 @@ async def refund_saga_smoke() -> None:
 
     settings = Settings(app_env="test", database_url="memory://", llm_model="stub", llm_model_small="")
     deps = build_deps(settings)
-    deps.llm = StubLLM()  # 注入 stub
+    deps.tools.orders.orders["o_1001"].category = "APPAREL"
+    deps.llm = StubLLM(order_id="o_1001", sku_id="sku_1", reason_code="NO_LONGER_NEEDED")
     graph = build_graph(deps, checkpointer=InMemorySaver())
     state = {"tenant_id": "tenant_demo", "user_id": "u_demo", "ticket_id": "tk_refund",
              "thread_id": "th_refund", "run_id": "r_refund", "trace_id": "tr_refund",
-             "messages": [{"role": "user", "content": "衣服有质量问题想退款"}]}
+             "messages": [{"role": "user", "content": "订单 o_1001 未发货，买错了，申请退款"}]}
     cfg = {"configurable": {"thread_id": "tk_refund:r_refund"}}
     result = await graph.ainvoke(state, config=cfg)
-    # 真实语料下退款质量规则无金额上限 -> 风控 REVIEW -> HITL；审批通过后继续
+    # 未出库退款规则无金额上限 -> 风控 REVIEW -> HITL；审批通过后继续
     if "__interrupt__" in result:
         approval_id = result["__interrupt__"][0].value["approval_id"]
         await deps.persistence.decide_approval(tenant_id="tenant_demo", approval_id=approval_id,
                                               decision="APPROVED", reviewer_id="smoke")
         result = await graph.ainvoke(Command(resume={"approval_id": approval_id, "decision": "APPROVED"}), config=cfg)
     print("saga run:", {"intent": (result.get("intent_result") or {}).get("intent"),
+                        "validation": result.get("validated_decision"),
                         "policy": (result.get("policy_decision") or {}).get("decision"),
                         "risk": result.get("risk_decision"),
                         "quote_id": result.get("quote_id"),

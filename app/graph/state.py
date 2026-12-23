@@ -20,6 +20,7 @@ class AgentState(TypedDict):
     conversation_summary: NotRequired[dict]
     current_message_id: NotRequired[str]
     # 记忆系统（非权威，仅供理解与措辞）：情景/语义召回 + 统计
+    dialogue: NotRequired[dict]
     memory_context: NotRequired[dict]
     memory_meta: NotRequired[dict]
 
@@ -55,10 +56,13 @@ class AgentState(TypedDict):
     reservation_expires_at: NotRequired[str]
     reservation_amount_minor: NotRequired[int]
     requote_count: NotRequired[int]
+    risk_facts: NotRequired[dict]
+    risk_decision_id: NotRequired[str]
     risk_decision: NotRequired[str]
     risk_reason_codes: NotRequired[list[str]]
     risk_by_action: NotRequired[dict]
 
+    return_verified: NotRequired[bool]
     approval_id: NotRequired[str]
     approval_status: NotRequired[str]
     submit_status: NotRequired[str]

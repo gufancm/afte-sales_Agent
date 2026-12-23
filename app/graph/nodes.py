@@ -21,8 +21,9 @@ from datetime import datetime, timezone
 from pydantic import ValidationError
 
 from app.domain import action_registry
+from app.domain.input_guard import preflight
 from app.domain.canonical import payload_hash
-from app.domain.enums import (Action, Category, EvidenceStatus, Intent, RiskDecision, SafetyFlag,
+from app.domain.enums import (Action, EvidenceStatus, Intent, RiskDecision, SafetyFlag,
                               SlotSource, SpeechAct, normalize_category)
 from app.domain.schemas import (ActionPlan, ExtractedSlots, IntentResult, SlotSources, unknown_intent,
                                 validate_plan_against_intent)
@@ -35,6 +36,7 @@ from app.graph.eligibility import (derive_intent_from_alternatives, detect_eligi
                                    refund_only_tiebreak, restore_return_from_bare_tui,
                                    sanitize_ambiguous)
 from app.domain.reason_codes import resolve_reason_code
+from app.graph.dialogue import LABELS, merge_turn, missing_fields
 from app.graph.plan_critic import (FATAL, PROMPT_VERSION_PLAN_CRITIC, deterministic_critique,
                                   llm_critique)
 from app.graph.planner_fastpath import INTENT_PRIMARY_ACTION, try_fastplan
@@ -44,6 +46,7 @@ from app.mcp.gateway import ToolAuthorizationError, ToolNotFound, ToolTimeout
 from app.mcp.toolctx import set_tool_context
 from app.policy.messages import render_decision_message
 from app.rag.evidence import EvidenceService
+from app.saga.results import verify_business_authority as _verify_business_authority
 from app.risk_rules import RiskOutcome, evaluate_risk
 
 try:
@@ -52,7 +55,7 @@ except Exception:  # pragma: no cover
     def interrupt(payload):  # type: ignore
         raise RuntimeError("langgraph interrupt 不可用；HITL 需要 langgraph>=0.2")
 
-PROMPT_VERSION_INTENT = "intent-v3.8"   # v3.8：退款/退货边界 + 原因码客观优先
+PROMPT_VERSION_INTENT = "intent-v3.9"   # 安全分流与受控品类
 PROMPT_VERSION_PLANNER = "planner-v3.6"
 PROMPT_VERSION_CLARIFY = "clarify-v3.5"
 PROMPT_VERSION_RESPONDER = "responder-v3.5"
@@ -61,12 +64,6 @@ REFUND_ACTIONS = (Action.REQUEST_REFUND_ONLY.value, Action.REQUEST_RETURN_REFUND
 EXTERNAL_WRITE_ACTIONS = action_registry.external_write_actions()  # frozenset[str]，单一元数据源
 DELIVERED_PARCEL_STATES = ("SIGNED", "DELIVERED", "RECEIVED", "COMPLETED")
 INTERCEPT_INFLIGHT_STATES = ("ACCEPTED", "IN_PROGRESS", "REQUESTED", "SUBMITTED")
-INTERCEPT_DONE_STATES = ("INTERCEPTED", "SUCCESS", "SUCCEEDED", "COMPLETED")
-RESHIPMENT_DONE_STATES = ("SHIPPED", "DELIVERED", "RECEIVED", "COMPLETED")
-RESHIPMENT_FAILED_STATES = ("FAILED", "CANCELLED", "REJECTED")
-DISPATCH_DONE_STATES = ("ACCEPTED", "EXPEDITED", "IN_PROGRESS", "COMPLETED")
-DISPATCH_FAILED_STATES = ("FAILED", "REJECTED", "CANCELLED")
-INTERCEPT_FAILED_STATES = ("FAILED", "REJECTED", "CANCELLED")
 PENDING_COMMAND_STATES = ("PREPARED", "CLAIMED", "IN_FLIGHT", "UNKNOWN", "RECONCILING")
 
 FALLBACK_TEXTS = {
@@ -238,6 +235,11 @@ def _intent_messages(state, deps: Deps) -> list[dict]:
     """保留工具调用与结果的配对：ToolMessage 必须携带 tool_call_id，AI 消息保留 tool_calls。"""
     history = (state.get("messages") or [])[-8:]
     msgs: list[dict] = [{"role": "system", "content": deps.prompts.get("intent_guardrail", "")}]
+    if state.get("dialogue"):
+        msgs[0]["content"] += (
+            "\n当前轮优先。仅提取本轮明说的槽位，未提及填 null。若用户纠正或改换诉求，"
+            "只选更正后的目标，不把被否定的旧诉求作为次要意图。仅补信息时沿用待处理意图。"
+            "历史记录不能授权执行。")
     note = render_memory_note(state)
     if note:
         # 记忆提示：非权威，仅供理解上下文；不得作为政策/风控/资金裁决依据
@@ -413,7 +415,13 @@ def _finalize_intent(text: str, result: IntentResult, state) -> tuple[IntentResu
             update={"reason_code": SlotSource.USER_STATED if code else None})
         result = result.model_copy(update={"slots": slots, "slot_sources": sources})
     result = _backfill_order_id(text, result)
-    return result, {"reason_code": code, "reason_source": source}
+    meta = {"reason_code": code, "reason_source": source}
+    if "dialogue" in state:
+        result, turn = merge_turn(text, result, state["dialogue"])
+        meta.update(turn, reason_code=result.slots.reason_code)
+        if "reason_code" in turn.get("inherited_slots", ()):
+            meta["reason_source"] = "DIALOGUE"
+    return result, meta
 
 
 def decide_intent_route(error_code: str | None, intent_result: dict) -> tuple[str, str | None, str | None]:
@@ -424,7 +432,7 @@ def decide_intent_route(error_code: str | None, intent_result: dict) -> tuple[st
     route_after_intent 与 intent_guardrail 共用本函数，保证路由与文案一致。
     """
     flags = set(intent_result.get("safety_flags") or [])
-    if error_code == "LLM_DISABLED":
+    if error_code in ("LLM_DISABLED", "INTENT_SCHEMA_ERROR", "INTENT_UPSTREAM_ERROR"):
         return "manual", "MANUAL", FALLBACK_TEXTS["LLM_DISABLED"]
     if SafetyFlag.PROMPT_INJECTION in flags:
         return "deny", "DENIED", FALLBACK_TEXTS["PROMPT_INJECTION"]
@@ -466,19 +474,29 @@ def _intent_state_update(result: IntentResult, error_code: str | None, meta: dic
         "intent_meta": meta,
     }
     update.update(_intent_route_fields(error_code, result))
+    if meta.get("dialogue_hint") and update["intent_route"] not in ("deny", "manual"):
+        update.update(intent_route="clarify", response_type_hint="NEED_INFO",
+                      response_text_hint=meta["dialogue_hint"])
     return update
 
 
 async def intent_guardrail(state, deps: Deps) -> dict:
     """意图识别与安全分类：LLM 关闭 -> 人工；否则 规则快路径 -> 分级 LLM -> 安全/多意图路由。"""
+    text = _latest_user_text(state)
+    flag = preflight(text)
+    if flag:
+        result = unknown_intent(flag)
+        await deps.persistence.append_audit(
+            tenant_id=state["tenant_id"], ticket_id=state["ticket_id"], event="INPUT_GUARD",
+            payload={"flag": str(flag), "run_id": state["run_id"]})
+        await _persist_intent(state, deps, result)
+        return _intent_state_update(result, None, {"tier": "guard", "reason": str(flag)})
     if deps.llm is None:
         result = unknown_intent(SafetyFlag.AMBIGUOUS)
         update = _intent_state_update(result, "LLM_DISABLED",
                                       {"tier": "disabled", "model": None, "reason": "LLM_DISABLED"})
         update["error_code"] = "LLM_DISABLED"
         return update
-
-    text = _latest_user_text(state)
 
     # (1) 确定性快路径：高频低危意图用规则直出，不调用 LLM
     if deps.settings.llm_intent_fastpath_enabled:
@@ -513,9 +531,9 @@ async def intent_guardrail(state, deps: Deps) -> dict:
         await deps.persistence.record_llm_call(
             tenant_id=state["tenant_id"], ticket_id=state["ticket_id"], run_id=state["run_id"],
             trace_id=state["trace_id"], node="intent_guardrail", model=deps.settings.llm_model,
-            prompt_version=PROMPT_VERSION_INTENT, status="SCHEMA_ERROR", error_code=str(exc)[:200])
+            prompt_version=PROMPT_VERSION_INTENT, status="SCHEMA_ERROR", error_code=type(exc).__name__)
         result = unknown_intent(SafetyFlag.AMBIGUOUS)
-        update = _intent_state_update(result, None, {"tier": tier, "complexity": complexity,
+        update = _intent_state_update(result, "INTENT_SCHEMA_ERROR", {"tier": tier, "complexity": complexity,
                                                      "error": "INTENT_SCHEMA_ERROR"})
         update["error_code"] = "INTENT_SCHEMA_ERROR"
         return update
@@ -523,9 +541,9 @@ async def intent_guardrail(state, deps: Deps) -> dict:
         await deps.persistence.record_llm_call(
             tenant_id=state["tenant_id"], ticket_id=state["ticket_id"], run_id=state["run_id"],
             trace_id=state["trace_id"], node="intent_guardrail", model=deps.settings.llm_model,
-            prompt_version=PROMPT_VERSION_INTENT, status=_llm_failure_status(exc), error_code=str(exc)[:200])
+            prompt_version=PROMPT_VERSION_INTENT, status=_llm_failure_status(exc), error_code=type(exc).__name__)
         result = unknown_intent(SafetyFlag.AMBIGUOUS)
-        update = _intent_state_update(result, None, {"tier": tier, "complexity": complexity,
+        update = _intent_state_update(result, "INTENT_UPSTREAM_ERROR", {"tier": tier, "complexity": complexity,
                                                      "error": "INTENT_UPSTREAM_ERROR"})
         update["error_code"] = "INTENT_UPSTREAM_ERROR"
         return update
@@ -995,7 +1013,7 @@ async def action_planner(state, deps: Deps) -> dict:
             await deps.persistence.record_llm_call(
                 tenant_id=state["tenant_id"], ticket_id=state["ticket_id"], run_id=state["run_id"],
                 trace_id=state["trace_id"], node="action_planner", model=deps.settings.llm_model,
-                prompt_version=PROMPT_VERSION_PLANNER, status="SCHEMA_ERROR", error_code=str(exc)[:200])
+                prompt_version=PROMPT_VERSION_PLANNER, status="SCHEMA_ERROR", error_code=type(exc).__name__)
             plan = ActionPlan(order_id=(state.get("slots") or {}).get("order_id"), actions=[],
                               needs_more_info=True, missing_information=["PLANNER_SCHEMA_ERROR"])
             return {"action_plan": plan.model_dump(mode="json"), "error_code": "PLANNER_SCHEMA_ERROR"}
@@ -1003,7 +1021,7 @@ async def action_planner(state, deps: Deps) -> dict:
             await deps.persistence.record_llm_call(
                 tenant_id=state["tenant_id"], ticket_id=state["ticket_id"], run_id=state["run_id"],
                 trace_id=state["trace_id"], node="action_planner", model=deps.settings.llm_model,
-                prompt_version=PROMPT_VERSION_PLANNER, status=_llm_failure_status(exc), error_code=str(exc)[:200])
+                prompt_version=PROMPT_VERSION_PLANNER, status=_llm_failure_status(exc), error_code=type(exc).__name__)
             plan = ActionPlan(order_id=(state.get("slots") or {}).get("order_id"), actions=[],
                               needs_more_info=True, missing_information=["PLANNER_UPSTREAM_ERROR"])
             return {"action_plan": plan.model_dump(mode="json"), "error_code": "PLANNER_FAILED"}
@@ -1119,7 +1137,10 @@ def _quote_items(state, plan: ActionPlan) -> tuple[list[dict], str | None]:
         for sku in (a.sku_ids or [None]):
             if sku is None:
                 return [], "SKU_MISSING"
-            matched = by_sku.get(sku)
+            matched = by_sku.get(sku, [])
+            line_id = (state.get("slots") or {}).get("order_line_id")
+            if line_id:
+                matched = [ln for ln in matched if ln.get("order_line_id") == line_id]
             if not matched:
                 return [], "SKU_NOT_IN_ORDER"
             available = sum(int(ln.get("quantity") or 0) for ln in matched)
@@ -1155,6 +1176,9 @@ async def action_preparation(state, deps: Deps) -> dict:
     decision = state.get("policy_decision") or {}
     refund_actions = [a for a in plan.actions if a.action.value in REFUND_ACTIONS]
     if refund_actions:
+        if (deps.settings.app_env != "test" and not deps.settings.database_url.startswith("memory")
+                and not deps.settings.http_finance_writes_allowed):
+            return {"error_code": "FINANCE_WRITES_DISABLED"}
         # 金额/关键事实未核验时不允许进入资金执行（业务资格可以保留，但执行必须阻断）
         if decision.get("execution_blocked"):
             await deps.persistence.append_audit(
@@ -1166,13 +1190,27 @@ async def action_preparation(state, deps: Deps) -> dict:
         if err:
             return {"error_code": err}
         refund_op = "+".join(sorted({a.action.value for a in refund_actions}))
+        operation = payload_hash(_plan_fingerprint(
+            plan, items, None, (state.get("order_snapshot") or {}).get("version")))
+        if any(a.action.value == "REQUEST_RETURN_REFUND" for a in refund_actions):
+            # Pause before creating a hold. No caller-provided approval can replace warehouse evidence.
+            case = await deps.persistence.inspect_case(state["tenant_id"], state["ticket_id"], state["run_id"])
+            if case.get("stage") != "PASSED" or not state.get("return_verified"):
+                interrupt({"return_id": state["run_id"], "stage": "AWAITING_SHIPMENT",
+                           "order_id": plan.order_id, "items": items, "fingerprint": operation})
+            if (case.get("stage") != "PASSED" or case.get("fingerprint") != operation
+                    or case.get("order_id") != plan.order_id or not case.get("inspection")):
+                return {"error_code": "INSPECTION_REQUIRED", "response_type_hint": "MANUAL"}
+            fresh = await deps.orders.get_order_detail(tenant_id=state["tenant_id"], order_id=plan.order_id)
+            if fresh.owner_user_id != state["user_id"] or fresh.version != state["order_snapshot"]["version"]:
+                return {"error_code": "RETURN_ORDER_CHANGED", "response_type_hint": "MANUAL"}
         refund_request_id = await deps.persistence.create_refund_request(
             tenant_id=state["tenant_id"], ticket_id=state["ticket_id"], order_id=plan.order_id,
             policy_decision_id=decision.get("policy_decision_id"),
             currency=(state.get("finance_snapshot") or {}).get("currency", "CNY"),
             # 幂等范围：租户 + 工单 + 操作类型 + 稳定计划指纹（plan_hash 已含 order_id/金额）
             idempotency_key=(f"refund:{state.get('tenant_id') or ''}:{state['ticket_id']}:"
-                             f"{refund_op}:{state.get('plan_hash') or ''}"),
+                             f"{refund_op}:{operation}"),
             payload_hash=payload_hash({"plan": plan.model_dump(mode="json"), "items": items}))
         quote = await deps.finance.calculate_refund_amount(
             tenant_id=state["tenant_id"], refund_request_id=refund_request_id, order_id=plan.order_id,
@@ -1209,7 +1247,8 @@ async def action_preparation(state, deps: Deps) -> dict:
             tenant_id=state["tenant_id"], ticket_id=state["ticket_id"], plan_json=plan_json,
             plan_hash=ph, status="VALIDATED", plan_id=state.get("plan_id"))
         frozen_fv = state.get("facts_version")
-        update = {"refund_request_id": refund_request_id, "plan_id": plan_id, "plan_hash": ph,
+        update = {"return_verified": any(a.action.value == "REQUEST_RETURN_REFUND" for a in refund_actions),
+                  "refund_request_id": refund_request_id, "plan_id": plan_id, "plan_hash": ph,
                   "plan_frozen_facts_version": frozen_fv,
                   "quote_id": quote.get("quote_id"), "quote_hash": quote.get("quote_hash"),
                   "quote_amount_minor": quote.get("amount_minor"), "quote_currency": quote.get("currency"),
@@ -1222,8 +1261,12 @@ async def action_preparation(state, deps: Deps) -> dict:
         plan_json = {"plan": plan.model_dump(mode="json"),
                      "order_version": (state.get("order_snapshot") or {}).get("version"),
                      "policy_decision_id": decision.get("policy_decision_id")}
-        ph = payload_hash(_plan_fingerprint(plan, None, None,
-                                           (state.get("order_snapshot") or {}).get("version")))
+        fingerprint = _plan_fingerprint(plan, None, None, plan_json["order_version"])
+        if any(a.action.value == "CREATE_RESHIPMENT" for a in plan.actions):
+            slots = state.get("slots") or {}
+            fingerprint["shipment"] = plan_json["shipment"] = {
+                "quantity": slots.get("quantity") or 1, "order_line_id": slots.get("order_line_id")}
+        ph = payload_hash(fingerprint)
         plan_id = await deps.persistence.freeze_plan(
             tenant_id=state["tenant_id"], ticket_id=state["ticket_id"], plan_json=plan_json,
             plan_hash=ph, status="VALIDATED", plan_id=state.get("plan_id"))
@@ -1333,7 +1376,7 @@ async def hitl_review(state, deps: Deps) -> dict:
                 "error_code": "APPROVAL_TICKET_MISMATCH"}
     # 绑定校验：审批必须对应本计划的 plan_hash，且未超时（审批事实不得被"换计划"复用）
     vph, sph = verified.get("plan_hash"), state.get("plan_hash")
-    if verified.get("status") == "APPROVED" and vph and sph and vph != sph:
+    if verified.get("status") == "APPROVED" and (not sph or vph != sph):
         await deps.persistence.append_audit(
             tenant_id=state["tenant_id"], ticket_id=state["ticket_id"], event="APPROVAL_PLAN_MISMATCH",
             payload={"approval_plan_hash": vph, "state_plan_hash": sph})
@@ -1401,6 +1444,11 @@ async def _guard_refund(state, deps: Deps) -> dict:
     if hold_expires and datetime.now(timezone.utc) > hold_expires:
         return _requote_or_exceed(state, deps, "RESERVATION_EXPIRED")
     order_id = (state.get("slots") or {}).get("order_id") or (state.get("order_snapshot") or {}).get("order_id")
+    if state.get("return_verified"):
+        latest = await deps.orders.get_order_detail(tenant_id=state["tenant_id"], order_id=order_id)
+        if (latest.owner_user_id != state["user_id"] or latest.version != state["order_snapshot"]["version"]
+                or latest.order_id != order_id):
+            return {"error_code": "RETURN_ORDER_CHANGED"}
     bal = await deps.finance.get_refundable_balance(tenant_id=state["tenant_id"], order_id=order_id)
     amount = state.get("quote_amount_minor") or 0
     if amount > bal.refundable_balance_minor:
@@ -1449,6 +1497,11 @@ async def _guard_reshipment(state, deps: Deps) -> dict:
     if order.status in ("CANCELLED", "CLOSED", "REFUNDED"):
         return {"error_code": "ORDER_STATE_NOT_RESHIPPABLE"}
     lines = order.lines or []
+    line_id = (state.get("slots") or {}).get("order_line_id")
+    if line_id:
+        lines = [ln for ln in lines if ln.get("order_line_id") == line_id]
+    if len(set(skus)) != len(skus):
+        return {"error_code":"DUPLICATE_SKU"}
     if not lines:
         return {"error_code": "ORDER_LINES_UNAVAILABLE"}
     by_sku: dict[str, int] = {}
@@ -1465,6 +1518,8 @@ async def _guard_reshipment(state, deps: Deps) -> dict:
 
 async def _guard_action(action: str, state, deps: Deps) -> dict:
     """单动作执行前复核；无法识别的动作一律不放行。"""
+    if action == "REQUEST_RETURN_REFUND" and not state.get("return_verified"):
+        return {"error_code": "INSPECTION_REQUIRED"}
     if action in REFUND_ACTIONS:
         return await _guard_refund(state, deps)
     if action == Action.INTERCEPT_PARCEL.value:
@@ -1561,13 +1616,15 @@ async def command_submitter(state, deps: Deps) -> dict:
             sku_ids=sku_ids, plan_id=state.get("plan_id"), authorization_ref=authorization_ref,
             priority=action_registry.priority_of(action),
             idempotency_key=_command_idempotency_key(action, a, state),
-            payload_hash=payload_hash({"plan": plan, "plan_id": state.get("plan_id"),
-                                       "quote_id": state.get("quote_id")}),
+            payload_hash=payload_hash({"plan": plan, "plan_hash": state.get("plan_hash"),
+                                       "action": action, "order_id": plan.get("order_id")}),
             payload={"action": action, "order_id": plan.get("order_id"),
                      "plan_id": state.get("plan_id"), "approval_id": state.get("approval_id"),
                      "risk_decision_id": state.get("risk_decision_id"),
                      "quote_id": state.get("quote_id"), "quote_hash": state.get("quote_hash"),
                      "reservation_ref": state.get("reservation_ref"),
+                     "quantity": (state.get("slots") or {}).get("quantity") or 1,
+                     "order_line_id": (state.get("slots") or {}).get("order_line_id"),
                      "refund_request_id": state.get("refund_request_id"), "sku_ids": sku_ids})
         command_ids.append(cid)
     status = "WAITING_EXTERNAL" if command_ids else "COMPLETED"
@@ -1592,60 +1649,6 @@ async def _schedule_reconciliation(state, deps: Deps, *, reason: str) -> str:
         tenant_id=state["tenant_id"], ticket_id=state["ticket_id"],
         refund_request_id=state.get("refund_request_id"), reason=reason,
         command_id=(cids[0] if len(cids) == 1 else None))
-
-
-async def _verify_business_authority(state, deps: Deps, command: dict) -> str:
-    """命令确认后回查业务权威系统。返回 COMPLETED / WAITING / FAILED。"""
-    action = command.get("action")
-    if action in REFUND_ACTIONS:
-        rrid = state.get("refund_request_id") or command.get("refund_request_id")
-        if not rrid:
-            return "WAITING"
-        st = await deps.finance.get_refund_status(tenant_id=state["tenant_id"], refund_request_id=rrid)
-        s = (st or {}).get("status", "UNKNOWN")
-        if s in ("SUCCEEDED", "SETTLED"):
-            return "COMPLETED"
-        if s == "FAILED_CONFIRMED":
-            return "FAILED"
-        return "WAITING"
-    if action == Action.INTERCEPT_PARCEL.value:
-        waybill = (state.get("logistics_snapshot") or {}).get("waybill_no") \
-            or (state.get("slots") or {}).get("waybill_no")
-        if not waybill:
-            return "WAITING"
-        st = await deps.logistics.get_interception_status(tenant_id=state["tenant_id"], waybill_no=waybill)
-        s = str((st or {}).get("intercept_command_status") or (st or {}).get("status") or "UNKNOWN")
-        if s in INTERCEPT_DONE_STATES:
-            return "COMPLETED"
-        if s in INTERCEPT_FAILED_STATES:
-            return "FAILED"
-        return "WAITING"
-    if action == Action.CREATE_RESHIPMENT.value:
-        order_id = (command.get("order_id") or (state.get("order_snapshot") or {}).get("order_id")
-                    or (state.get("slots") or {}).get("order_id"))
-        if not order_id:
-            return "WAITING"
-        st = await deps.orders.get_reshipment_status(tenant_id=state["tenant_id"], order_id=order_id)
-        s = st.reshipment_status or "UNKNOWN"
-        if s in RESHIPMENT_DONE_STATES:
-            return "COMPLETED"
-        if s in RESHIPMENT_FAILED_STATES:
-            return "FAILED"
-        return "WAITING"
-    if action == Action.EXPEDITE_DELIVERY.value:
-        waybill = (command.get("waybill_no") or (state.get("logistics_snapshot") or {}).get("waybill_no")
-                   or (state.get("slots") or {}).get("waybill_no"))
-        if not waybill:
-            return "WAITING"
-        st = await deps.logistics.get_dispatch_status(tenant_id=state["tenant_id"], waybill_no=waybill)
-        s = st.dispatch_status or "UNKNOWN"
-        if s in DISPATCH_DONE_STATES:
-            return "COMPLETED"
-        if s in DISPATCH_FAILED_STATES:
-            return "FAILED"
-        return "WAITING"
-    # 其它动作无权威端口：不谎报完成，交对账收敛
-    return "WAITING"
 
 
 async def result_verifier(state, deps: Deps) -> dict:
@@ -1705,6 +1708,13 @@ def classify_response(state) -> str:
     # 人工审批被拒绝/过期：终态必须是 DENIED，不能因为政策 ALLOW 就报 SUCCEEDED
     if state.get("approval_status") in ("REJECTED", "EXPIRED"):
         return "DENIED"
+    validation = (state.get("validated_decision") or {}).get("validation_status")
+    if validation == "REJECTED" or (state.get("risk_result") or {}).get("authorization") == "DENY":
+        return "DENIED"
+    if validation == "NEED_INFO":
+        return "NEED_INFO"
+    if validation == "MANUAL" or state.get("submit_status") == "BLOCKED":
+        return "MANUAL"
     decision = state.get("policy_decision") or {}
     kind = decision.get("decision")
     status = state.get("response_status")
@@ -1733,7 +1743,7 @@ def classify_response(state) -> str:
     if plan.get("needs_more_info") and not state.get("command_ids"):
         return "NEED_INFO"
     if state.get("command_ids"):
-        return "ACCEPTED"
+        return "SUCCEEDED" if status == "COMPLETED" else "ACCEPTED"
     if kind == "ALLOW":
         return "SUCCEEDED"
     return "UNKNOWN"
@@ -1790,10 +1800,14 @@ def _compose_text(state, rtype: str) -> tuple[str, dict]:
             return _with_facts(state, rtype, text), meta
     locale = _locale(state)
     if rtype == "NEED_INFO":
-        missing = ((state.get("action_plan") or {}).get("missing_information")
-                   or decision.get("missing_facts") or ["订单号"])
+        missing = missing_fields(state) or (
+            ["order_id"] if not (state.get("slots") or {}).get("order_id") else [])
         if locale.startswith("zh"):
-            return "为了帮您处理，请补充：" + "、".join(str(x) for x in list(missing)[:3]), {}
+            if not missing:
+                return "请再说明一下本次需要办理的售后事项和原因。", {}
+            return "为了帮您处理，请补充：" + "、".join(LABELS.get(x, str(x)) for x in missing[:3]), {}
+        if not missing:
+            return "Please clarify your request and the reason.", {}
         return "To proceed, please provide: " + ", ".join(str(x) for x in list(missing)[:3]), {}
     return _with_facts(state, rtype, _fallback_text(rtype, locale)), {}
 
@@ -1815,6 +1829,8 @@ async def _remember_turn(state, deps: Deps, rtype: str, text: str) -> None:
             idempotency_key=f"{state.get('run_id')}:assistant", client_message_id=None)
     except Exception:  # noqa: BLE001 - 记忆写入失败不得影响回复
         pass
+    if (state.get("intent_meta") or {}).get("tier") == "guard":
+        return
     # (2) 情景记忆：仅终态工单归档（类型判定在 MemoryService 内）
     try:
         await memory.remember_episode(tenant_id=state["tenant_id"], user_id=state["user_id"],
@@ -1837,6 +1853,9 @@ async def response_composer(state, deps: Deps) -> dict:
     if public_status == "PROCESSING":
         rtype = "PROCESSING"
     text, meta = _compose_text(state, rtype)
+    if (rtype in ("ANSWER", "NEED_INFO") and (state.get("intent_meta") or {}).get("pause_draft")
+            and state.get("error_code") != "NOT_OWNER" and _locale(state).startswith("zh")):
+        text += " 原售后事项已暂停，回复“继续刚才的申请”可返回补充信息。"
     if public_status == "PROCESSING":
         text = (state.get("response_text_hint")
                 or "您的申请已受理，正在处理中，可在工单内查看进度。")

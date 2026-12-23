@@ -8,8 +8,8 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -i ${PIP_INDEX_URL} -r requirements.txt
+COPY requirements.txt requirements.lock ./
+RUN pip install --no-cache-dir -i ${PIP_INDEX_URL} -r requirements.txt -c requirements.lock
 
 COPY . .
 

@@ -28,7 +28,7 @@ from app.policy.repository import InMemoryRuleRepository
 def _rule(rule_id, when, decision, reason, *, priority=100, stage=None, clauses=("CL-T-1",),
           cap=None, cap_type="AUTO_EXEC_THRESHOLD", effective_from=None, effective_to=None,
           status="PUBLISHED"):
-    return Rule(rule_id=rule_id, version="t-1", priority=priority, when=list(when),
+    return Rule(tenant_scope="t", rule_id=rule_id, version="t-1", priority=priority, when=list(when),
                 decision=decision, reason_code=reason, required_clause_ids=list(clauses),
                 amount_cap_minor=cap, cap_type=cap_type, stage=stage,
                 effective_from=effective_from, effective_to=effective_to, status=status)

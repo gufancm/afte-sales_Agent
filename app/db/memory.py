@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any
 
+from app.db.operations import check_memory_lease
+from app.db.requests import MemoryRequests, RequestConflict
 from app.observability import metrics as M
 
 
@@ -16,7 +17,7 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-class InMemoryPersistence:
+class InMemoryPersistence(MemoryRequests):
     def __init__(self) -> None:
         self.tickets: dict[str, dict] = {}
         self.messages: dict[str, list] = {}
@@ -41,7 +42,7 @@ class InMemoryPersistence:
         self.user_profiles: dict[tuple[str, str], dict] = {}
 
     async def create_ticket(self, *, tenant_id, user_id, order_id, intent, status="NEW",
-                            workflow_version="v3"):
+                            workflow_version="v4"):
         tid = _uuid()
         self.tickets[tid] = {"ticket_id": tid, "tenant_id": tenant_id, "user_id": user_id, "order_id": order_id,
                              "intent": intent, "status": status, "version": 0, "event_sequence": 0,
@@ -52,7 +53,10 @@ class InMemoryPersistence:
         return {"ticket_id": tid, "status": status, "version": 0}
 
     async def get_ticket(self, *, tenant_id, ticket_id):
-        return self.tickets.get(ticket_id)
+        ticket = self.tickets.get(ticket_id)
+        if ticket and ticket.get("tenant_id") == tenant_id:
+            return {k: v for k, v in ticket.items() if k not in {"request_key", "request_hash", "dialogue_state", "_admitted"}}
+        return None
 
     async def set_ticket_status(self, *, tenant_id, ticket_id, status):
         """更新工单状态（投诉转人工等）。幂等：状态相同不递增版本。"""
@@ -162,7 +166,12 @@ class InMemoryPersistence:
         ids = set(command_ids or [])
         return [{"command_id": c["command_id"], "action": c.get("action"), "status": c.get("status"),
                  "last_error": c.get("last_error"), "refund_request_id": c.get("refund_request_id"),
-                 "plan_id": c.get("plan_id")} for c in self.commands if c["command_id"] in ids]
+                 "order_id": c.get("order_id"), "waybill_no": c.get("waybill_no"),
+                 "idempotency_key": c.get("idempotency_key"),
+                 "manual": any(t["status"] == "MANUAL_RECONCILE" and t.get("command_id") == c["command_id"]
+                               for t in self.reconciliations),
+                 "plan_id": c.get("plan_id")} for c in self.commands
+                if c["command_id"] in ids and c["tenant_id"] == tenant_id]
 
     async def record_llm_call(self, **kw):
         self.llm_calls.append(kw)
@@ -195,9 +204,9 @@ class InMemoryPersistence:
         return rid
 
     async def ensure_approval_task(self, *, tenant_id, ticket_id, plan_id, plan_hash, quote_id, expected_version):
-        key = (tenant_id, plan_hash)
+        key = (tenant_id, ticket_id, plan_hash, plan_id, quote_id)
         for a in self.approvals.values():
-            if (a["tenant_id"], a["plan_hash"]) == key:
+            if (a["tenant_id"], a["ticket_id"], a["plan_hash"], a["plan_id"], a["quote_id"]) == key:
                 return {**a, "created": False}
         aid = _uuid()
         rec = {"approval_id": aid, "tenant_id": tenant_id, "ticket_id": ticket_id, "plan_id": plan_id,
@@ -207,27 +216,46 @@ class InMemoryPersistence:
 
     async def load_and_verify_approval(self, *, approval_id, tenant_id):
         a = self.approvals.get(approval_id)
-        if not a:
+        if not a or a["tenant_id"] != tenant_id:
             return {"approval_id": approval_id, "status": "REJECTED", "expired": False}
         exp = a.get("expires_at")
         expired = bool(exp and str(exp) < _now()) if exp else False
         return {"approval_id": approval_id, "status": a.get("status", "REJECTED"),
-                "plan_hash": a.get("plan_hash"), "expired": expired}
+                "plan_hash": a.get("plan_hash"), "ticket_id": a["ticket_id"], "expired": expired,
+                "plan_id": a.get("plan_id"), "quote_id": a.get("quote_id")}
 
     async def decide_approval(self, *, tenant_id, approval_id, decision, reviewer_id,
-                              reviewer_role=None, comment=None, allowed_roles=None):
+                              reviewer_role=None, comment=None, allowed_roles=None, ticket_id=None, run_id=None, deferred=False):
         roles = [r.strip().lower() for r in (allowed_roles or []) if r and r.strip()]
         if roles and (reviewer_role or "").strip().lower() not in roles:
             raise PermissionError("REVIEWER_ROLE_NOT_ALLOWED")
-        if approval_id in self.approvals:
-            self.approvals[approval_id].update({"status": decision, "reviewer_id": reviewer_id,
-                                               "reviewer_role": reviewer_role, "decision_comment": comment})
+        approval = self.approvals.get(approval_id)
+        if (not approval or approval["tenant_id"] != tenant_id or approval["status"] != "PENDING"
+                or (ticket_id is not None and approval["ticket_id"] != ticket_id)
+                or (await self.load_and_verify_approval(tenant_id=tenant_id, approval_id=approval_id))["expired"]):
+            return False
+        if run_id is not None:
+            run = self.runs.get(run_id, {})
+            if (run.get("ticket_id") != ticket_id or run.get("status") != "WAITING_APPROVAL"
+                    or run.get("pending_approval_id") != approval_id
+                    or self.tickets[ticket_id]["active_run_id"] != run_id):
+                return False
+            run.update(job={"kind":"approval", "approval_id":approval_id, "decision":decision},
+                       status="QUEUED", response=None)
+        approval.update(status=decision, reviewer_id=reviewer_id,
+                        reviewer_role=reviewer_role, decision_comment=comment)
         M.APPROVALS.labels(decision=str(decision)).inc()
+        return True
 
     async def create_refund_request(self, *, tenant_id, ticket_id, order_id, policy_decision_id, currency,
                                     idempotency_key, payload_hash):
+        for row in self.refund_requests.values():
+            if row["tenant_id"] == tenant_id and row["idempotency_key"] == idempotency_key:
+                if row["payload_hash"] != payload_hash or row["ticket_id"] != ticket_id:
+                    raise RequestConflict("IDEMPOTENCY_CONFLICT")
+                return row["refund_request_id"]
         rid = _uuid()
-        self.refund_requests[rid] = {"refund_request_id": rid, "tenant_id": tenant_id, "order_id": order_id,
+        self.refund_requests[rid] = {"ticket_id": ticket_id, "payload_hash": payload_hash, "refund_request_id": rid, "tenant_id": tenant_id, "order_id": order_id,
                                      "status": "CREATED", "amount_minor": 0, "idempotency_key": idempotency_key}
         return rid
 
@@ -244,11 +272,17 @@ class InMemoryPersistence:
             self.refund_requests[refund_request_id]["status"] = "AUTHORIZED"
 
     async def enqueue_command(self, **kw):
+        check_memory_lease(self.runs.get(kw.get("run_id"), {}))
+        key = kw.get("idempotency_key") or f"{kw.get('authorization_ref') or kw.get('ticket_id')}:{kw['action']}"
+        for row in self.commands:
+            if row["tenant_id"] == kw["tenant_id"] and row["idempotency_key"] == key:
+                if any(row.get(k) != kw.get(k) for k in ("payload_hash", "ticket_id", "action")):
+                    raise RequestConflict("IDEMPOTENCY_CONFLICT")
+                return row["command_id"]
+        kw["idempotency_key"] = key
         cid = _uuid()
         rec = {"command_id": cid, "status": "PREPARED", "attempt_count": 0,
                "priority": int(kw.get("priority", 100)),
-               "idempotency_key": kw.get("idempotency_key")
-               or f"{kw.get('authorization_ref') or kw.get('ticket_id')}:{kw.get('action')}",
                **kw}
         self.commands.append(rec)
         M.COMMANDS.labels(action=str(kw.get("action") or "unknown")).inc()
@@ -257,7 +291,7 @@ class InMemoryPersistence:
     async def create_reconciliation_task(self, *, tenant_id, ticket_id, refund_request_id, reason,
                                          command_id=None):
         for t in self.reconciliations:
-            if (t.get("ticket_id") == ticket_id and t.get("reason") == reason
+            if (t.get("ticket_id") == ticket_id and t.get("reason") == reason and t.get("command_id") == command_id
                     and t.get("status") in ("PENDING", "RUNNING")):
                 return t["task_id"]
         tid = _uuid()
@@ -293,10 +327,12 @@ class InMemoryPersistence:
             lease_until = command.get("lease_until")
             if not lease_until or str(lease_until) >= now:
                 continue
-            if int(command.get("attempt_count", 0)) >= int(max_attempts):
-                command["status"] = "UNKNOWN"
-            else:
-                command["status"] = "PREPARED"
+            command["status"] = "UNKNOWN"
+            command["last_error"] = "LEASE_EXPIRED"
+            await self.create_reconciliation_task(
+                tenant_id=command["tenant_id"], ticket_id=command["ticket_id"],
+                command_id=command["command_id"], refund_request_id=command.get("refund_request_id"),
+                reason="LEASE_EXPIRED")
             command["lease_until"] = None
             reclaimed.append({
                 "command_id": command["command_id"],
@@ -311,18 +347,31 @@ class InMemoryPersistence:
         for a in self.approvals.values():
             if a.get("status") == "PENDING" and a.get("expires_at") and str(a["expires_at"]) < now:
                 a["status"] = "EXPIRED"
+                ticket = self.tickets.get(a["ticket_id"], {})
+                run = self.runs.get(ticket.get("active_run_id"), {})
+                if run.get("pending_approval_id") == a["approval_id"] and run.get("status") == "WAITING_APPROVAL":
+                    await self.finish_run(
+                        tenant_id=a["tenant_id"], ticket_id=a["ticket_id"], run_id=run["run_id"],
+                        status="FAILED", ticket_status="MANUAL", event_type="approval_expired",
+                        payload={"approval_id": a["approval_id"]},
+                        response={"run_id": run["run_id"], "ticket_id": a["ticket_id"],
+                                  "run_status": "FAILED", "response_type": "MANUAL"})
                 out.append({"approval_id": a["approval_id"], "tenant_id": a["tenant_id"],
                             "ticket_id": a.get("ticket_id"), "plan_hash": a.get("plan_hash")})
         return out
 
     # ---------------- Worker 支撑（与 SqlPersistence 对齐） ----------------
-    async def claim_next_command(self):
-        ready = [c for c in self.commands if c.get("status") == "PREPARED"]
+    async def claim_next_command(self, *, command_id=None):
+        ready = [c for c in self.commands if c.get("status") == "PREPARED"
+                 and (not command_id or c["command_id"] == command_id)]
         ready.sort(key=lambda c: (int(c.get("priority", 100)), self.commands.index(c)))
         for c in ready:
             c["status"] = "CLAIMED"
             c["attempt_count"] = c.get("attempt_count", 0) + 1
             c["lease_until"] = (datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat()
+            if c["action"] == "REQUEST_RETURN_REFUND":
+                case = await self.inspect_case(c["tenant_id"], c["ticket_id"], c.get("run_id"))
+                return {**c, "return_verified": case.get("stage")=="PASSED" and case.get("order_id")==c["order_id"]}
             return dict(c)
         return None
 
@@ -346,7 +395,7 @@ class InMemoryPersistence:
         if status == "UNKNOWN":
             command = next((c for c in self.commands if c["command_id"] == command_id), {})
             self.reconciliations.append({
-                "task_id": _uuid(), "ticket_id": command.get("ticket_id"),
+                "task_id": _uuid(), "tenant_id": tenant_id, "ticket_id": command.get("ticket_id"),
                 "refund_request_id": command.get("refund_request_id"),
                 "command_id": command_id, "reason": "UNKNOWN_COMMAND",
                 "status": "PENDING", "attempt_count": 0})
@@ -363,8 +412,10 @@ class InMemoryPersistence:
         self.outbox_published.append(aggregate_id)
         return None
 
-    async def claim_due_reconciliation(self):
+    async def claim_due_reconciliation(self, *, command_id: str | None = None):
         for t in self.reconciliations:
+            if command_id is not None and t.get("command_id") != command_id:
+                continue
             if t.get("status", "PENDING") == "PENDING":
                 t["status"] = "RUNNING"
                 t["attempt_count"] = t.get("attempt_count", 0) + 1
@@ -379,18 +430,20 @@ class InMemoryPersistence:
         return None
 
     async def reconcile_command_result(self, *, command_id, result):
-        if result.get("status") not in ("SUCCEEDED", "SETTLED"):
+        status = _map_result_status(result.get("status"))
+        if status not in ("CONFIRMED", "FAILED_CONFIRMED"):
             return None
         for command in self.commands:
-            if command["command_id"] == command_id and command.get("status") == "UNKNOWN":
-                command["status"] = "CONFIRMED"
+            if command["command_id"] == command_id and command.get("status") in ("UNKNOWN", "IN_FLIGHT"):
+                command["status"] = status
                 command["last_error"] = None
-                return "CONFIRMED"
+                return status
         return None
 
 
 def _map_result_status(s):
     return {
+        "SETTLED": "CONFIRMED", "FAILED_CONFIRMED": "FAILED_CONFIRMED",
         "SUCCEEDED": "CONFIRMED", "MANUAL": "CONFIRMED", "UNSUPPORTED": "FAILED_CONFIRMED",
         "ACCEPTED": "IN_FLIGHT", "REQUESTED": "IN_FLIGHT", "SUBMITTED": "IN_FLIGHT",
         "HELD": "CONFIRMED",

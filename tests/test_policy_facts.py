@@ -80,7 +80,7 @@ def test_day_index_invalid_is_none():
 
 # ---------- 7 天 / 15 天边界 ----------
 def test_within_7_days_allows_no_reason_return():
-    d = _engine().decide(tenant_id="t", intent=Intent.RETURN_REFUND,
+    d = _engine().decide(tenant_id="tenant_demo", intent=Intent.RETURN_REFUND,
                          facts=_facts(claim_at="2026-10-20T12:00:00+08:00"), as_of=AS_OF)
     assert d.decision == "ALLOW"
     assert d.reason_code == "NO_REASON_WITHIN_7D"
@@ -88,7 +88,7 @@ def test_within_7_days_allows_no_reason_return():
 
 
 def test_day_8_denies_no_reason_return():
-    d = _engine().decide(tenant_id="t", intent=Intent.RETURN_REFUND,
+    d = _engine().decide(tenant_id="tenant_demo", intent=Intent.RETURN_REFUND,
                          facts=_facts(delivered_at="2026-10-13T10:00:00+08:00"), as_of=AS_OF)
     assert d.decision == "DENY"
     assert d.reason_code == "NO_REASON_WINDOW_EXPIRED"
@@ -96,7 +96,7 @@ def test_day_8_denies_no_reason_return():
 
 def test_missing_claim_time_goes_manual_not_need_info():
     """申请时点是平台记录的权威事实，缺失不能让用户补填（否则可改写时效裁决）。"""
-    d = _engine().decide(tenant_id="t", intent=Intent.RETURN_REFUND,
+    d = _engine().decide(tenant_id="tenant_demo", intent=Intent.RETURN_REFUND,
                          facts=_facts(claim_at=None), as_of=AS_OF)
     assert d.decision == "MANUAL"
     assert d.reason_code == "AUTHORITATIVE_FACT_UNAVAILABLE"
@@ -105,7 +105,7 @@ def test_missing_claim_time_goes_manual_not_need_info():
 
 def test_missing_delivered_at_goes_manual():
     """签收时间是系统权威事实，缺失不应让用户“随便填一个”，直接转人工。"""
-    d = _engine().decide(tenant_id="t", intent=Intent.RETURN_REFUND,
+    d = _engine().decide(tenant_id="tenant_demo", intent=Intent.RETURN_REFUND,
                          facts=_facts(delivered_at=None), as_of=AS_OF)
     assert d.decision == "MANUAL"
     assert d.reason_code == "AUTHORITATIVE_FACT_UNAVAILABLE"
@@ -113,12 +113,12 @@ def test_missing_delivered_at_goes_manual():
 
 
 def test_bakery_uses_next_day_basis():
-    ok = _engine().decide(tenant_id="t", intent=Intent.RESHIPMENT,
+    ok = _engine().decide(tenant_id="tenant_demo", intent=Intent.RESHIPMENT,
                           facts=_facts(category="BAKERY", reason="DATE_DISSATISFIED",
                                        delivered_at="2026-10-05T10:00:00+08:00",
                                        claim_at="2026-10-20T10:00:00+08:00"), as_of=AS_OF)
     assert ok.decision == "ALLOW" and ok.reason_code == "BAKERY_EXCHANGE_WITHIN_15D"
-    late = _engine().decide(tenant_id="t", intent=Intent.RESHIPMENT,
+    late = _engine().decide(tenant_id="tenant_demo", intent=Intent.RESHIPMENT,
                             facts=_facts(category="BAKERY", reason="DATE_DISSATISFIED",
                                          delivered_at="2026-10-04T10:00:00+08:00",
                                          claim_at="2026-10-20T10:00:00+08:00"), as_of=AS_OF)
@@ -127,14 +127,14 @@ def test_bakery_uses_next_day_basis():
 
 # ---------- 品类例外 / 兜底 ----------
 def test_unknown_category_goes_manual_even_with_matching_allow_rule():
-    d = _engine().decide(tenant_id="t", intent=Intent.RETURN_REFUND,
+    d = _engine().decide(tenant_id="tenant_demo", intent=Intent.RETURN_REFUND,
                          facts=_facts(category="UNKNOWN"), as_of=AS_OF)
     assert d.decision == "MANUAL"
     assert d.reason_code == "CATEGORY_UNKNOWN_REVIEW"
 
 
 def test_fresh_exemption_beats_window_rule():
-    d = _engine().decide(tenant_id="t", intent=Intent.RETURN_REFUND,
+    d = _engine().decide(tenant_id="tenant_demo", intent=Intent.RETURN_REFUND,
                          facts=_facts(category="FRESH"), as_of=AS_OF)
     assert d.decision == "DENY"
     assert d.reason_code == "NO_REASON_FRESH_EXEMPT"
@@ -152,7 +152,7 @@ def test_deny_beats_allow_regardless_of_priority():
                   when=[Condition("order.status", "eq", "DELIVERED")],
                   decision="DENY", reason_code="TEST_DENY"),
              _allow_all(priority=9999)]
-    d = _engine(rules).decide(tenant_id="t", intent=Intent.RETURN_REFUND,
+    d = _engine(rules).decide(tenant_id="tenant_demo", intent=Intent.RETURN_REFUND,
                               facts=_facts(), as_of=AS_OF)
     assert d.decision == "DENY" and d.reason_code == "TEST_DENY"
 
@@ -164,14 +164,14 @@ def test_same_stage_conflict_with_different_outcomes_goes_manual():
              Rule(rule_id="R-TEST-B", version="test", priority=10, stage=20,
                   when=[Condition("order.status", "eq", "DELIVERED")],
                   decision="ALLOW", reason_code="B")]
-    d = _engine(rules).decide(tenant_id="t", intent=Intent.UNKNOWN, facts=_facts(), as_of=AS_OF)
+    d = _engine(rules).decide(tenant_id="tenant_demo", intent=Intent.UNKNOWN, facts=_facts(), as_of=AS_OF)
     assert d.decision == "MANUAL" and d.reason_code == "POLICY_CONFLICT"
 
 
 # ---------- 金额语义 ----------
 def test_amount_over_auto_threshold_goes_manual_but_keeps_eligibility():
     facts = _facts(reason="LATE_DELIVERY", amount=2500)
-    d = _engine().decide(tenant_id="t", intent=Intent.COMPLAINT, facts=facts, as_of=AS_OF)
+    d = _engine().decide(tenant_id="tenant_demo", intent=Intent.COMPLAINT, facts=facts, as_of=AS_OF)
     assert d.decision == "MANUAL"
     assert d.reason_code == "AMOUNT_EXCEEDS_AUTO_THRESHOLD"
     assert d.amount_cap is not None and d.amount_cap.cap_minor == 2000
@@ -182,7 +182,7 @@ def test_amount_over_auto_threshold_goes_manual_but_keeps_eligibility():
 
 
 def test_amount_within_cap_allows():
-    d = _engine().decide(tenant_id="t", intent=Intent.COMPLAINT,
+    d = _engine().decide(tenant_id="tenant_demo", intent=Intent.COMPLAINT,
                          facts=_facts(reason="LATE_DELIVERY", amount=2000), as_of=AS_OF)
     assert d.decision == "ALLOW"
 
@@ -192,13 +192,13 @@ def test_policy_limit_over_cap_denies():
                   when=[Condition("claim.reason_code", "eq", "LATE_DELIVERY")],
                   decision="ALLOW", reason_code="CAP_ALLOW", amount_cap_minor=100,
                   cap_type="POLICY_LIMIT")]
-    d = _engine(rules).decide(tenant_id="t", intent=Intent.COMPLAINT,
+    d = _engine(rules).decide(tenant_id="tenant_demo", intent=Intent.COMPLAINT,
                               facts=_facts(reason="LATE_DELIVERY", amount=101), as_of=AS_OF)
     assert d.decision == "DENY" and d.reason_code == "AMOUNT_EXCEEDS_POLICY_LIMIT"
 
 
 def test_missing_amount_blocks_execution_not_eligibility():
-    d = _engine().decide(tenant_id="t", intent=Intent.COMPLAINT,
+    d = _engine().decide(tenant_id="tenant_demo", intent=Intent.COMPLAINT,
                          facts=_facts(reason="LATE_DELIVERY"), as_of=AS_OF)
     assert d.decision == "ALLOW"
     assert d.execution_blocked is True
@@ -215,16 +215,16 @@ def test_ruleset_hash_is_content_addressed():
     changed[idx] = Rule(rule_id=r.rule_id, version=r.version, priority=r.priority + 1,
                         when=r.when, decision=r.decision, reason_code=r.reason_code,
                         required_clause_ids=r.required_clause_ids, stage=r.stage)
-    d1 = _engine(base).decide(tenant_id="t", intent=Intent.RETURN_REFUND, facts=_facts(), as_of=AS_OF)
-    d2 = _engine(changed).decide(tenant_id="t", intent=Intent.RETURN_REFUND, facts=_facts(), as_of=AS_OF)
+    d1 = _engine(base).decide(tenant_id="tenant_demo", intent=Intent.RETURN_REFUND, facts=_facts(), as_of=AS_OF)
+    d2 = _engine(changed).decide(tenant_id="tenant_demo", intent=Intent.RETURN_REFUND, facts=_facts(), as_of=AS_OF)
     assert d1.ruleset_hash and len(d1.ruleset_hash) == 64
     assert d1.ruleset_hash != d2.ruleset_hash          # 内容变了，指纹必须变
     assert d1.ruleset_hash == _engine(base).decide(
-        tenant_id="t", intent=Intent.RETURN_REFUND, facts=_facts(category="FRESH"), as_of=AS_OF).ruleset_hash
+        tenant_id="tenant_demo", intent=Intent.RETURN_REFUND, facts=_facts(category="FRESH"), as_of=AS_OF).ruleset_hash
 
 
 def test_trace_reproducibility_fields():
-    d = _engine().decide(tenant_id="t", intent=Intent.RETURN_REFUND, facts=_facts(), as_of=AS_OF)
+    d = _engine().decide(tenant_id="tenant_demo", intent=Intent.RETURN_REFUND, facts=_facts(), as_of=AS_OF)
     assert d.ruleset_version == "2026.10-jd"
     assert d.facts_snapshot_id and len(d.facts_snapshot_id) == 64
     assert d.evaluated_at == AS_OF

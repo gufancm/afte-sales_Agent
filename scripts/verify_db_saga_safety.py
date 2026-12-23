@@ -185,6 +185,7 @@ async def _test_duplicate_enqueue() -> None:
         count = await session.scalar(text(
             "SELECT count(*) FROM saga_commands WHERE tenant_id=:tenant AND idempotency_key=:key"),
             {"tenant": TENANT, "key": idempotency_key})
+    assert first == second, "重复提交必须返回同一个命令 ID"
     assert count == 1, "相同幂等键重复提交必须只有一条数据库命令"
     async with system_transaction(persistence.sf) as session:
         await session.execute(text("DELETE FROM outbox_events WHERE aggregate_id=:cid"),
@@ -203,17 +204,6 @@ async def _test_concurrent_workers() -> None:
     await finance.prepare(ORDER_ID, 20000)
     idempotency_key = f"safety:concurrent:{uuid.uuid4()}"
     command_id = await _enqueue(persistence, str(uuid.uuid4()), idempotency_key)
-    other_commands: list[tuple[str, str | None]] = []
-    async with system_transaction(persistence.sf) as session:
-        rows = (await session.execute(text(
-            "SELECT command_id::text, next_retry_at::text FROM saga_commands "
-            "WHERE status='PREPARED' AND command_id<>:cid"),
-            {"cid": command_id})).all()
-        other_commands = [(str(row[0]), None if row[1] is None else str(row[1])) for row in rows]
-        if other_commands:
-            await session.execute(text(
-                "UPDATE saga_commands SET next_retry_at=now()+interval '1 hour' "
-                "WHERE status='PREPARED' AND command_id<>:cid"), {"cid": command_id})
     await _dispose_engine()
 
     first, second = await asyncio.gather(
@@ -227,13 +217,6 @@ async def _test_concurrent_workers() -> None:
     assert await _command_status(persistence, command_id) == "CONFIRMED"
     state = await _finance_state(persistence)
     assert state == {"refundable_minor": 19000, "refund_count": 1}, state
-    if other_commands:
-        async with system_transaction(persistence.sf) as session:
-            for other_id, next_retry_at in other_commands:
-                await session.execute(text(
-                    "UPDATE saga_commands SET next_retry_at=CAST(:next AS timestamptz) "
-                    "WHERE command_id=:cid"),
-                    {"next": next_retry_at, "cid": other_id})
     print("CONCURRENT_WORKER_OK", {"command_id": command_id, "claims": 1, "status": "CONFIRMED"})
     await _dispose_engine()
 
@@ -257,7 +240,7 @@ async def _test_crash_after_finance_success() -> None:
 
     await persistence.mark_command_result(command_id=command_id, tenant_id=TENANT,
                                            result={"status": "UNKNOWN", "error": "WORKER_CRASH"})
-    task = await persistence.claim_due_reconciliation()
+    task = await persistence.claim_due_reconciliation(command_id=command_id)
     assert task and task.get("command_id") == command_id, task
     assert task.get("refund_request_id"), "UNKNOWN 对账必须携带退款申请 ID"
     authority = await finance.get_reconciliation_result(
@@ -285,7 +268,7 @@ async def _test_response_lost() -> None:
     assert await _command_status(persistence, command_id) == "UNKNOWN"
     assert await _finance_state(persistence) == {"refundable_minor": 19000, "refund_count": 1}
 
-    task = await persistence.claim_due_reconciliation()
+    task = await persistence.claim_due_reconciliation(command_id=command_id)
     assert task and task.get("command_id") == command_id, task
     assert task.get("refund_request_id"), "响应丢失对账必须携带退款申请 ID"
     authority = await finance.get_reconciliation_result(
@@ -308,14 +291,13 @@ async def _child(kind: str, command_id: str | None, mode: str) -> None:
     status = "CONFIRMED"
     try:
         if kind == "claim":
-            if current and current.get("status") == "PREPARED":
-                claimed = await persistence.claim_next_command()
-                current = claimed
-            print(json.dumps(current, default=str) if current else "null")
+            # A snapshot of a lease owned by the other process is not a successful claim.
+            claimed = await persistence.claim_next_command(command_id=command_id)
+            print(json.dumps(claimed, default=str) if claimed else "null")
         elif kind == "execute":
             assert current
             if current.get("status") == "PREPARED":
-                claimed = await persistence.claim_next_command()
+                claimed = await persistence.claim_next_command(command_id=command_id)
                 if not claimed or claimed["command_id"] != command_id:
                     raise AssertionError("执行子进程未能领取目标命令")
                 current = claimed

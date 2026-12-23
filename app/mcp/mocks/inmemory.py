@@ -17,6 +17,7 @@ class InMemoryOMS:
         self.orders: dict[str, OrderSnapshot] = {}
         self.refund_stats: dict[str, dict] = {}
         self.reshipments: dict[str, str] = {}
+        self.reshipment_keys: dict[str, str] = {}
         self._idem: dict[str, dict] = {}
 
     def seed(self, order: OrderSnapshot) -> None:
@@ -46,7 +47,7 @@ class InMemoryOMS:
         self.reshipments[order_id] = status
 
     async def get_reshipment_status(self, *, tenant_id: str, order_id: str) -> FulfillmentStatus:
-        return FulfillmentStatus(order_id=order_id,
+        return FulfillmentStatus(order_id=order_id, idempotency_key=self.reshipment_keys.get(order_id),
                                  reshipment_status=self.reshipments.get(order_id, "UNKNOWN"), version="f0")
 
     async def hold_fulfillment(self, *, tenant_id: str, order_id: str, idempotency_key: str) -> dict:
@@ -56,12 +57,14 @@ class InMemoryOMS:
         self._idem[idempotency_key] = res
         return res
 
-    async def create_reshipment(self, *, tenant_id: str, order_id: str, sku_ids: list[str], idempotency_key: str) -> dict:
+    async def create_reshipment(self, *, tenant_id: str, order_id: str, sku_ids: list[str], idempotency_key: str, quantity: int = 1,
+                                order_line_id: str | None = None) -> dict:
         if idempotency_key in self._idem:
             return self._idem[idempotency_key]
-        res = {"status": "SUBMITTED", "reshipment_id": str(uuid.uuid4()), "order_id": order_id, "sku_ids": sku_ids}
+        res = {"status": "SUBMITTED", "reshipment_id": str(uuid.uuid4()), "order_id": order_id, "sku_ids": sku_ids, "quantity":quantity, "order_line_id":order_line_id}
         self._idem[idempotency_key] = res
         self.reshipments[order_id] = "CREATED"
+        self.reshipment_keys[order_id] = idempotency_key
         return res
 
 
@@ -70,6 +73,7 @@ class InMemoryTMS:
         self.tracking: dict[str, LogisticsSnapshot] = {}
         self.intercepts: dict[str, dict] = {}
         self.dispatches: dict[str, str] = {}
+        self.dispatch_keys: dict[str, str] = {}
         self._idem: dict[str, dict] = {}
 
     def seed(self, snap: LogisticsSnapshot) -> None:
@@ -85,7 +89,7 @@ class InMemoryTMS:
             return self._idem[idempotency_key]
         res = {"status": "ACCEPTED", "intercept_command_status": "ACCEPTED", "waybill_no": waybill_no}
         self._idem[idempotency_key] = res
-        self.intercepts[waybill_no] = res
+        self.intercepts[waybill_no] = {**res, "idempotency_key": idempotency_key}
         return res
 
     async def get_interception_status(self, *, tenant_id: str, waybill_no: str) -> dict:
@@ -97,13 +101,14 @@ class InMemoryTMS:
         res = {"status": "REQUESTED", "waybill_no": waybill_no}
         self._idem[idempotency_key] = res
         self.dispatches[waybill_no] = "IN_PROGRESS"
+        self.dispatch_keys[waybill_no] = idempotency_key
         return res
 
     def seed_dispatch_status(self, waybill_no: str, status: str) -> None:
         self.dispatches[waybill_no] = status
 
     async def get_dispatch_status(self, *, tenant_id: str, waybill_no: str) -> DispatchStatus:
-        return DispatchStatus(waybill_no=waybill_no,
+        return DispatchStatus(waybill_no=waybill_no, idempotency_key=self.dispatch_keys.get(waybill_no),
                               dispatch_status=self.dispatches.get(waybill_no, "UNKNOWN"), version="d0")
 
 

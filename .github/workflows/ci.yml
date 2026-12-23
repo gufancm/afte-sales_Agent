@@ -37,7 +37,7 @@ jobs:
       - name: 安装依赖
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements.txt -c requirements.lock
 
       - name: 测试 + 覆盖率（低于阈值即失败）
         run: |
@@ -95,7 +95,7 @@ jobs:
           cache: pip
 
       - name: 安装依赖
-        run: pip install -r requirements.txt
+        run: pip install -r requirements.txt -c requirements.lock
 
       - name: 运行离线评测集（门槛不达标即失败）
         env:
@@ -134,8 +134,10 @@ jobs:
           sed -i 's/^RERANK_ENABLED=.*/RERANK_ENABLED=false/' .env
           grep -E '^(LLM_MODEL|RAG_BACKEND|RERANK_ENABLED)=' .env
 
-      - name: 启动依赖服务（DB / Redis / MCP Mock / Worker）
-        run: docker compose up -d postgres redis mcp-mock worker
+      - name: 启动依赖并执行数据库迁移
+        run: |
+          docker compose up -d postgres redis mcp-mock
+          docker compose run --rm migrate
 
       - name: 等待依赖就绪
         run: |
@@ -144,6 +146,20 @@ jobs:
             sleep 5
           done
           docker compose ps
+
+      - name: 数据库并发、崩溃、审批恢复与终态回写测试
+        run: |
+          docker compose run --rm --no-deps \
+            -e POLICY_WORKER_DSN=postgresql+asyncpg://aftersale_worker:worker_pw_change_me@postgres:5432/aftersale \
+            api python scripts/verify_db_saga_safety.py
+          docker compose run --rm --no-deps \
+            -e APP_ENV=test -e DATABASE_URL=memory:// -e CHECKPOINT_DATABASE_URL= -e CHECKPOINT_BACKEND=memory \
+            -e TEST_APP_DSN=postgresql+asyncpg://aftersale_app:app_pw_change_me@postgres:5432/aftersale \
+            -e TEST_REQUEST_DSN=postgresql+asyncpg://aftersale_worker:worker_pw_change_me@postgres:5432/aftersale \
+            -e CHECKPOINT_TEST_DSN=postgresql://agent_user:change-me@postgres:5432/aftersale \
+            api python -m pytest -q tests/test_request_lifecycle.py tests/test_checkpointer.py tests/test_operations.py
+          docker compose run --rm --no-deps api python -m scripts.eval_conversations --repeat 3 --concurrency 4
+          docker compose up -d worker
 
       - name: DB + Saga 全链路验证（命令派发 + Worker 回执 + 资金结果）
         run: |

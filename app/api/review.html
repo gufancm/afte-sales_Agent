@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>售后工作台 · 审批与跟进</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#162f37;background:#f4f7f8;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+header{background:#10373c;color:#fff}header div,main{max-width:1120px;margin:auto;padding:20px 28px}
+header div,.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header b{font-size:18px}header span{color:#a3d6c9;font-size:13px}h1{font-size:26px;margin:8px 0}h2{font-size:18px;margin:0 0 12px}
+section,article{border:1px solid #dce5e7;border-radius:12px;background:white;padding:22px;margin:16px 0}
+input,button,select,textarea{font:inherit;border:1px solid #c9d6d8;border-radius:7px;padding:9px 14px;background:white;color:inherit}
+button{cursor:pointer;font-weight:600}button:hover{border-color:#00766e}button:disabled{opacity:.5;cursor:default}
+.primary{background:#006d63;border-color:#006d63;color:white}.danger{color:#9e3030}
+input{flex:1;min-width:180px}textarea{width:100%;resize:vertical}small,p,dt{color:#547078}p{margin:6px 0}#notice{color:#95420e}
+.grid{display:grid;grid-template-columns:minmax(265px,34%) minmax(0,1fr);gap:18px;align-items:start}
+nav{max-height:70vh;overflow:auto}nav button{width:100%;margin-bottom:8px;text-align:left;padding:14px 16px}
+nav button[aria-current=true]{border-color:#008675;background:#e7f5f1}small{font-weight:400;display:block;overflow-wrap:anywhere}
+article{margin:0;overflow-wrap:anywhere}dl{display:grid;grid-template-columns:100px auto;gap:12px}dd{margin:0}
+strong{font-size:22px;color:#006d63}hr{border:0;border-top:1px solid #e4ebed;margin:20px 0}
+[hidden]{display:none!important}@media(max-width:700px){.grid{grid-template-columns:1fr}nav{max-height:250px}main{padding:14px}}
+</style>
+<header><div><b>售后工作台</b><span>审批与人工跟进</span></div></header>
+<main>
+<div class="row"><h1>工单队列</h1><button id="leave" hidden>退出</button></div>
+<section id="login">
+<h2>使用审核员身份登录</h2>
+<form class="row" id="auth"><input type="password" id="token" aria-label="访问令牌" required autocomplete="off" placeholder="粘贴访问令牌"><button class="primary">加载工单</button></form>
+<p>支持审核、财务和仓库角色。令牌仅在当前页面使用，刷新或退出后清除。</p>
+</section>
+<p id="notice" role="status"></p>
+<div id="work" hidden>
+<section class="row"><select aria-label="筛选工单" id="filter"><option value="">全部状态</option><option value="PENDING_APPROVAL">待审批</option><option value="MANUAL">人工跟进</option><option value="PROCESSING">处理中</option><option value="PENDING_RECONCILE">待对账</option><option value="POLICY_REVIEW">政策核实</option></select>
+<button id="previous">上一页</button><small id="count"></small><button id="next">下一页</button><button id="refresh">刷新队列</button></section>
+<div class="grid"><nav id="list" aria-label="工单列表"></nav>
+<article id="detail"><h2 id="title"></h2><dl id="fields"></dl>
+<details id="history" hidden><summary>最近 40 条对话</summary><div id="messages"></div></details>
+<form id="review" hidden><hr><label>审批意见<textarea rows="3" maxlength="500" id="comment"></textarea></label>
+<div class="row"><button class="danger" value="REJECTED">拒绝申请</button><button class="primary" value="APPROVED">批准执行</button></div>
+</form>
+<form id="case" hidden><hr>
+<label>处理方式<select id="operation"></select></label>
+<label id="handoff" hidden>接手人账号<input id="target" maxlength="100"></label>
+<label id="notes">处理意见或凭证编号<textarea rows="3" maxlength="500" id="evidence"></textarea></label>
+<button class="primary" type="submit">提交处理</button>
+</form></article></div>
+</div>
+</main>
+<script>
+const el=id=>document.getElementById(id);
+const names={PENDING_APPROVAL:"待审批",MANUAL:"人工跟进",PROCESSING:"处理中",PENDING_RECONCILE:"待对账",POLICY_REVIEW:"政策核实",
+REQUEST_REFUND_ONLY:"仅退款",REQUEST_RETURN_REFUND:"退货退款",CREATE_RESHIPMENT:"补发",INTERCEPT_PARCEL:"拦截包裹",EXPEDITE_DELIVERY:"催发货",
+REFUND_ONLY:"仅退款",RETURN_REFUND:"退货退款",RESHIPMENT:"补发",INTERCEPT_REFUND:"拦截退款",COMPLAINT:"投诉",EXPEDITE:"催发货",UNKNOWN:"待核实"};
+let page=0;
+let token="",rows=[],selected=null,busy=false,session={};
+const stages={AWAITING_SHIPMENT:"待买家寄回",SHIPPED:"待仓库签收",RECEIVED:"待质检",PASSED:"质检通过",FAILED:"验收未通过",EXPIRED:"处理超时"};
+const actions={CLAIM:"领取工单",REPLY:"回复用户",TRANSFER:"转派",RELEASE:"退回队列",CLOSE:"结案",HAND_BACK:"交还用户继续对话",RECHECK:"重新核对业务结果",RECEIVE:"登记签收",PASS:"质检通过并继续审核",FAIL:"验收未通过，转人工"};
+function optionsFor(row){
+ const c=row.case_data||{};
+ if(session.warehouse && c.stage==="SHIPPED")return ["RECEIVE"];
+ if(session.warehouse && c.stage==="RECEIVED")return ["PASS","FAIL"];
+ if(!["MANUAL","POLICY_REVIEW","PENDING_RECONCILE"].includes(row.status))return [];
+ const finance=session.roles?.includes("finance");
+ if(!finance && row.status==="PENDING_RECONCILE")return [];
+ if(!c.assignee)return ["CLAIM"];
+ if(c.assignee!==session.user)return [];
+ const list=["REPLY","TRANSFER","RELEASE"];
+ return row.status==="PENDING_RECONCILE"?list.concat("RECHECK"):list.concat("HAND_BACK","CLOSE");
+}
+el("operation").onchange=()=>{
+ const action=el("operation").value;
+ el("handoff").hidden=action!=="TRANSFER";el("target").required=action==="TRANSFER";
+ el("notes").hidden=["CLAIM","TRANSFER","RELEASE"].includes(action);
+ el("evidence").required=!el("notes").hidden;
+};
+function node(tag,value){const n=document.createElement(tag);n.textContent=value;return n}
+async function request(path,body){
+ const res=await fetch(path,{method:body?"POST":"GET",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:body?JSON.stringify(body):undefined,cache:"no-store"});
+ if(!res.ok)throw Error(({401:"令牌无效或已过期",403:"当前账号无审批权限或正在审批自己的工单",409:"任务已变更，请刷新后重试"})[res.status]||"请求失败，请重新加载工单核实状态");
+ return res.json()
+}
+function show(row){
+ el("history").open=false;el("history").hidden=!row||!session.reviewer;
+ el("messages").replaceChildren();
+ selected=row;el("case").hidden=true;el("review").hidden=true;el("comment").value="";
+ el("title").textContent=row?(names[row.status]||row.status):"暂无符合条件的工单";
+ const fields=el("fields");fields.replaceChildren();
+ for(const btn of el("list").children)btn.setAttribute("aria-current",String(btn.dataset.key===row?.ticket_id));
+ if(!row)return;
+ const add=(k,v,tag="span")=>{if(v==null||v==="")return;const dd=node("dd","");dd.append(node(tag,v));fields.append(node("dt",k),dd)};
+ add("工单编号",row.ticket_id);add("订单编号",row.plan_order_id||row.order_id);add("用户诉求",names[row.intent]||row.intent);
+ for(const a of row.actions||[]){add("执行动作",names[a.action]||a.action);add("商品编号",a.sku_ids?.join("、"))}
+ if(row.amount_minor!=null)add("报价金额",new Intl.NumberFormat("zh-CN",{style:"currency",currency:row.currency||"CNY"}).format(row.amount_minor/100),"strong");
+ add("核实原因",row.review_reason);
+ if(row.expires_at)add("审批截止",new Date(row.expires_at).toLocaleString());
+ if(row.quote_expires_at)add("报价截止",new Date(row.quote_expires_at).toLocaleString());
+ const c=row.case_data||{};
+ add("工作流",row.workflow_version);add("处理人",c.assignee);add("最近回复",c.reply);
+ add("退货进度",stages[c.stage]);add("寄回单号",c.tracking);add("签收记录",c.receipt);add("验收凭证",c.inspection);
+ for(const item of c.items||[])add("退货明细",item.sku_id+" × "+item.quantity);
+ const options=optionsFor(row);el("case").hidden=!options.length;
+ el("operation").replaceChildren(...options.map(k=>new Option(actions[k],k)));
+ el("target").value="";el("evidence").value="";el("operation").onchange();
+ el("review").hidden=!row.approval_id||row.status!=="PENDING_APPROVAL";
+ el("review").querySelector(".primary").disabled=[row.expires_at,row.quote_expires_at].some(t=>t&&Date.parse(t)<=Date.now());
+}
+el("history").ontoggle=async()=>{
+ if(!el("history").open||!selected)return;
+ const id=selected.ticket_id;
+ try{
+  const data=await request("/api/v1/tickets/"+encodeURIComponent(id)+"/history");
+  if(id!==selected?.ticket_id)return;
+  const labels={user:"用户",assistant:"助手",reviewer:"客服"};
+  el("messages").replaceChildren(...data.messages.map(m=>node("p",(labels[m.role]||m.role)+" · "+m.content)))
+ }catch(e){el("notice").textContent=e.message}
+};
+function render(){
+ const filtered=rows;
+ el("count").textContent="第 "+(page+1)+" 页，共 "+rows.length+" 条";
+ el("previous").disabled=page===0;el("next").disabled=!session.has_more;
+ const list=el("list");list.replaceChildren();
+ for(const r of filtered){const btn=node("button",(names[r.status]||r.status)+" · "+(names[r.intent]||r.intent));btn.dataset.key=r.ticket_id;btn.append(node("small",r.plan_order_id||r.order_id||r.ticket_id));btn.onclick=()=>{if(!busy)show(r)};list.append(btn)}
+ show(filtered.find(r=>r.ticket_id===selected?.ticket_id)||filtered[0]);
+}
+async function load(note="",target=page){
+ const params=new URLSearchParams({limit:"30",offset:String(target*30),status:el("filter").value});
+ const data=await request("/api/v1/review/queue?"+params);
+ if(target>0&&!data.items.length)return load(note,0);
+ page=target;session=data;rows=data.items;
+ el("login").hidden=true;el("work").hidden=false;el("leave").hidden=false;render();el("notice").textContent=note;
+}
+async function run(fn){if(busy)return;busy=true;el("filter").disabled=true;el("notice").textContent="正在处理…";try{await fn()}catch(e){el("notice").textContent=e.message}finally{busy=false;el("filter").disabled=false}}
+el("auth").onsubmit=e=>{e.preventDefault();run(()=>{token=el("token").value.trim();el("token").value="";return load()})};
+el("leave").onclick=()=>location.reload();el("refresh").onclick=()=>run(()=>load());el("filter").onchange=()=>run(()=>load("",0));
+el("previous").onclick=()=>run(()=>load("",page-1));
+el("next").onclick=()=>run(()=>load("",page+1));
+el("case").onsubmit=e=>{
+ e.preventDefault();const row=selected,action=el("operation").value;
+ if(!row||busy||!action||!confirm("确定"+actions[action]+"？"))return;
+ run(async()=>{
+  const data=await request("/api/v1/tickets/"+encodeURIComponent(row.ticket_id)+"/case",{
+   run_id:row.run_id,action,note:el("notes").hidden?"":el("evidence").value,
+   target:action==="TRANSFER"?el("target").value.trim():null});
+  await load(data.response||"已记录处理结果。")
+ })
+};
+el("review").onsubmit=e=>{
+ e.preventDefault();const row=selected,decision=e.submitter?.value;if(!decision||!row?.approval_id||busy)return;
+ if(!confirm("确定"+e.submitter.textContent+"？工单 "+row.ticket_id))return;
+ run(async()=>{const data=await request("/api/v1/tickets/"+encodeURIComponent(row.ticket_id)+"/approval",{approval_id:row.approval_id,decision,comment:el("comment").value});
+ el("review").hidden=true;await load(data.run_status==="QUEUED"?"审批已记录，已进入处理队列":data.resumed?"审批已记录，"+(data.response||"请查看工单进度"):"审批已记录，恢复失败，已转人工")})
+};
+</script>
+</html>

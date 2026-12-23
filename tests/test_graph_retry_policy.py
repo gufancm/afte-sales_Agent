@@ -35,7 +35,7 @@ def _compiled(policy, fn):
 
 def test_whitelists_are_disjoint_and_cover_all_nodes():
     assert RETRY_SAFE_NODES.isdisjoint(NO_RETRY_NODES)
-    graph = build_graph(SimpleNamespace(settings=Settings()), checkpointer=None)
+    graph = build_graph(SimpleNamespace(settings=Settings(workflow_v4_enabled=False)), checkpointer=None)
     assert set(graph.nodes) - {"__start__"} == RETRY_SAFE_NODES | NO_RETRY_NODES
 
 
@@ -47,7 +47,7 @@ def test_write_and_pause_nodes_never_retry():
 
 
 def test_compiled_graph_wires_retry_only_on_safe_nodes():
-    graph = build_graph(SimpleNamespace(settings=Settings()), checkpointer=None)
+    graph = build_graph(SimpleNamespace(settings=Settings(workflow_v4_enabled=False)), checkpointer=None)
     for name in RETRY_SAFE_NODES:
         assert graph.nodes[name].retry_policy, name
     for name in NO_RETRY_NODES:

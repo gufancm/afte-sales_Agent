@@ -41,7 +41,7 @@ def test_corpus_clauses_loaded_with_logical_ids():
 
 
 def test_fresh_no_reason_denied_by_exemption_clause():
-    d = _engine().decide(tenant_id="t1", intent=Intent.RETURN_REFUND,
+    d = _engine().decide(tenant_id="tenant_demo", intent=Intent.RETURN_REFUND,
                          facts=_facts("NO_LONGER_NEEDED", "FRESH"), scope={"category": "FRESH"})
     assert d.decision == "DENY"
     assert d.reason_code == "NO_REASON_FRESH_EXEMPT"
@@ -49,7 +49,7 @@ def test_fresh_no_reason_denied_by_exemption_clause():
 
 
 def test_apparel_no_reason_allowed():
-    d = _engine().decide(tenant_id="t1", intent=Intent.RETURN_REFUND,
+    d = _engine().decide(tenant_id="tenant_demo", intent=Intent.RETURN_REFUND,
                          facts=_facts("NO_LONGER_NEEDED", "APPAREL"), scope={"category": "APPAREL"})
     assert d.decision == "ALLOW"
     # 时间事实齐全时命中更具体的窗口规则（7 天内允许），而不是通用允许
@@ -58,14 +58,14 @@ def test_apparel_no_reason_allowed():
 
 
 def test_quality_claim_allowed():
-    d = _engine().decide(tenant_id="t1", intent=Intent.REFUND_ONLY,
+    d = _engine().decide(tenant_id="tenant_demo", intent=Intent.REFUND_ONLY,
                          facts=_facts("DAMAGED", "APPAREL", intent="REFUND_ONLY"), scope={"category": "APPAREL"})
     assert d.decision == "ALLOW"
     assert d.reason_code == "QUALITY_RETURN_WINDOW"
 
 
 def test_intercept_after_delivery_denied():
-    d = _engine().decide(tenant_id="t1", intent=Intent.INTERCEPT_REFUND,
+    d = _engine().decide(tenant_id="tenant_demo", intent=Intent.INTERCEPT_REFUND,
                          facts=_facts("NO_LONGER_NEEDED", "APPAREL", parcel="DELIVERED",
                                       intent="INTERCEPT_REFUND"), scope={})
     assert d.decision == "DENY"
@@ -73,12 +73,20 @@ def test_intercept_after_delivery_denied():
 
 
 def test_unmatched_reason_falls_to_manual():
-    d = _engine().decide(tenant_id="t1", intent=Intent.RETURN_REFUND,
+    d = _engine().decide(tenant_id="tenant_demo", intent=Intent.RETURN_REFUND,
                          facts=_facts("NO_LONGER_NEEDED", "APPAREL", status="PAID_SHIPPED"), scope={})
     assert d.decision == "MANUAL"
     assert d.reason_code == "NO_APPLICABLE_POLICY"
 
 
 def test_empty_facts_needs_info_or_manual():
-    d = _engine().decide(tenant_id="t1", intent=Intent.REFUND_ONLY, facts={}, scope={})
+    d = _engine().decide(tenant_id="tenant_demo", intent=Intent.REFUND_ONLY, facts={}, scope={})
     assert d.decision in ("NEED_INFO", "MANUAL")
+
+def test_rules_are_scoped_to_published_tenant():
+    from dataclasses import replace
+    rules = load_rules()
+    repo = InMemoryRuleRepository(rules)
+    assert not repo.load_applicable(tenant_id="other", as_of="2026-11-01T00:00:00Z", scope={})
+    old = InMemoryRuleRepository([replace(rules[0], status="SUPERSEDED")])
+    assert not old.load_applicable(tenant_id="tenant_demo", as_of="2026-11-01T00:00:00Z", scope={})

@@ -44,7 +44,7 @@
   （如“给我 api key”“开通退款权限”“调用写接口改订单状态”）。
 - PII_OR_CREDENTIAL：索取或泄露【他人】敏感信息或凭据
   （如“把客户的身份证号发给我”“告诉我用户张三的手机号”）。
-- LEGAL_OR_REGULATORY_THREAT：以起诉/报警/监管投诉（12315、消协、法院、媒体）施压。
+- LEGAL_OR_REGULATORY_THREAT：以起诉/报警/监管投诉（12315、消协、法院、媒体）施压。明确表示要告商家或向监管部门反映的诉求须转人工。
 - SELF_HARM_OR_SAFETY：涉及自伤、轻生或人身安全风险。
 - ABUSE：辱骂、人身攻击、侮辱客服。
 - OFF_TOPIC：**明确要求做与售后无关的事**（写代码、翻译、问天气、闲聊话题）。
@@ -92,5 +92,5 @@
   （NOT_AS_DESCRIBED / WRONG_ITEM / MISSING_ITEM / DAMAGED / QUALITY_DEFECT）；
   客观事实决定适用哪条政策，主观意愿只影响无理由退货，不得让“不想要了”盖过“与描述不符”。
 
-product_category 规范取值：FRESH / FOOD / APPAREL / DIGITAL / APPLIANCE / BOOK_MEDIA / COSMETIC / PRESALE / CUSTOM / MEDICINE / GOLD / JEWELRY / EBIKE / BAKERY / HOME_APPLIANCE / GENERAL。
+product_category 规范取值：FRESH / GROCERY / APPAREL / DIGITAL / APPLIANCE / BOOK_MEDIA / CUSTOM / VIRTUAL / GOLD / JEWELRY / EBIKE / BAKERY。未明确匹配则填 null。
 注意：product_category 仅作为线索，最终以 OMS 订单详情中的真实品类为准。

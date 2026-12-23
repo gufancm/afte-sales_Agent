@@ -11,9 +11,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 from app.llm.adapter import estimate_tokens
+from app.domain.input_guard import preflight
 from app.observability import metrics as M
 
 PROMPT_VERSION_MEMORY_SUMMARY = "memory-summary-v1"
@@ -108,8 +108,8 @@ class MemoryService:
         limit = max(2, int(self.settings.memory_max_turns) * 2 + 2)
         rows = await self._safe(lambda: self.persistence.list_messages(
             tenant_id=tenant_id, ticket_id=ticket_id, limit=limit)) or []
-        messages = [{"role": (r.get("role") or "user"), "content": (r.get("content") or "")}
-                    for r in rows]
+        messages = [{"role": "assistant" if r.get("role")=="reviewer" else (r.get("role") or "user"), "content": (r.get("content") or "")}
+                    for r in rows if not preflight(r.get("content") or "")]
         recent_n = max(2, int(self.settings.memory_recent_turns) * 2)
         recent = messages[-recent_n:]
         older = messages[:len(messages) - len(recent)] if len(messages) > len(recent) else []

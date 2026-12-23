@@ -1,0 +1,57 @@
+groups:
+  - name: aftersale
+    rules:
+      - alert: AftersaleEndpointDown
+        expr: up{job="aftersale"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: 售后 API 无法抓取指标
+      - alert: AftersaleWorkerSilent
+        expr: max by(service) (aftersale_worker_age_seconds) > 60
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: 售后 Worker 心跳中断
+      - alert: AftersaleUnknownCommand
+        expr: max(aftersale_backlog{kind="unknown"}) > 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: 存在未确认的外部操作，请先核对下游记录
+      - alert: AftersaleQueueBacklog
+        expr: max(aftersale_backlog{kind="queued"}) > 50
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: 售后 Agent 队列持续积压
+      - alert: AftersaleExpiredLease
+        expr: max(aftersale_backlog{kind="expired"}) > 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: 存在超期并且未被接管的工单
+      - alert: AftersaleStorageUnavailable
+        expr: aftersale_storage_ready{job="aftersale"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: 业务数据库或检查点持续不可用
+      - alert: AftersaleAdmissionPressure
+        expr: sum by(reason) (increase(aftersale_admission_rejected_total[5m])) >= 20
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: 五分钟内多次触发新工单或消息限流
+      - alert: AftersaleModelDegraded
+        expr: sum(increase(aftersale_model_fallback_total[5m])) >= 5 or sum(increase(aftersale_model_budget_exhausted_total[5m])) >= 5
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: 模型降级或预算耗尽次数过多
+      - alert: AftersaleWorkerMetricsDown
+        expr: up{job="aftersale-workers"} == 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: 后台进程的指标端点无法访问

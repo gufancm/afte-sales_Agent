@@ -15,7 +15,7 @@ class InMemoryRuleRepository:
     def load_applicable(self, *, tenant_id: str, as_of: str, scope: dict) -> list[Rule]:
         out: list[Rule] = []
         for r in self._rules:
-            if r.status == "RETIRED":
+            if r.status != "PUBLISHED" or r.tenant_scope != tenant_id:
                 continue
             # 有效期一律解析为带时区 datetime 比较（字符串比较会在不同时区偏移下出错）
             if r.effective_from and ts_before(as_of, r.effective_from):

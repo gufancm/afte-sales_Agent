@@ -120,6 +120,9 @@ async def test_result_verifier_confirms_reshipment_via_authority():
                                                  authorization_ref="plan:p1", payload_hash="ph", payload={})
     await deps.persistence.mark_command_result(command_id=cid, tenant_id="tenant_demo",
                                                result={"status": "SUCCEEDED"})
+    await deps.tools.orders.create_reshipment(
+        tenant_id="tenant_demo", order_id="o_1001", sku_ids=["sku_1"],
+        idempotency_key="plan:p1:CREATE_RESHIPMENT")
     deps.tools.orders.seed_reshipment_status("o_1001", "SHIPPED")
     out = await nodes.result_verifier(_state(command_ids=[cid]), deps)
     assert out["response_status"] == "COMPLETED"

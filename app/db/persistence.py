@@ -9,6 +9,8 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.db.operations import fence
+from app.db.requests import SqlRequests, RequestConflict
 from app.db.engine import system_transaction, tenant_transaction
 from app.observability import metrics as M
 
@@ -37,14 +39,14 @@ def _ts(value: Any) -> Any:
     return datetime.fromisoformat(text)
 
 
-class SqlPersistence:
+class SqlPersistence(SqlRequests):
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self.sf = session_factory
 
     # ---------------- 工单 / 消息 / 运行 ----------------
     async def create_ticket(self, *, tenant_id: str, user_id: str, order_id: str | None,
                             intent: str, status: str = "NEW",
-                            workflow_version: str = "v3") -> dict:
+                            workflow_version: str = "v4") -> dict:
         tid = _uuid()
         async with tenant_transaction(self.sf, tenant_id) as s:
             await s.execute(text(
@@ -59,7 +61,7 @@ class SqlPersistence:
         async with tenant_transaction(self.sf, tenant_id) as s:
             row = (await s.execute(text(
                 "SELECT ticket_id,user_id,order_id,intent,status,version,event_sequence,active_run_id,workflow_version "
-                "FROM aftersale_tickets WHERE ticket_id=:tid"), {"tid": ticket_id})).mappings().first()
+                "FROM aftersale_tickets WHERE tenant_id=:ten AND ticket_id=:tid"), {"tid": ticket_id, "ten": tenant_id})).mappings().first()
         return dict(row) if row else None
 
     async def set_ticket_status(self, *, tenant_id: str, ticket_id: str, status: str) -> bool:
@@ -242,7 +244,9 @@ class SqlPersistence:
             return []
         async with tenant_transaction(self.sf, tenant_id) as s:
             rows = (await s.execute(text(
-                "SELECT command_id::text AS command_id, action, status, last_error, "
+                "SELECT command_id::text AS command_id, action, status, last_error, order_id, waybill_no, idempotency_key, "
+                "EXISTS(SELECT 1 FROM reconciliation_tasks r WHERE r.command_id=saga_commands.command_id "
+                "AND r.status='MANUAL_RECONCILE') AS manual, "
                 "       refund_request_id::text AS refund_request_id, plan_id::text AS plan_id "
                 "FROM saga_commands WHERE tenant_id=:ten AND command_id = ANY(CAST(:ids AS uuid[]))"),
                 {"ten": tenant_id, "ids": ids})).mappings().all()
@@ -352,7 +356,7 @@ class SqlPersistence:
             row = (await s.execute(text(
                 "INSERT INTO approval_tasks(approval_id,tenant_id,ticket_id,plan_id,plan_hash,quote_id,status,expires_at) "
                 "VALUES(:aid,:ten,:tid,:pid,:ph,:qid,'PENDING', now() + interval '24 hours') "
-                "ON CONFLICT (tenant_id,ticket_id,plan_hash) DO NOTHING "
+                "ON CONFLICT (tenant_id,ticket_id,plan_hash,plan_id,quote_id) WHERE plan_hash IS NOT NULL DO NOTHING "
                 "RETURNING approval_id,plan_hash,status,expires_at"),
                 {"aid": aid, "ten": tenant_id, "tid": ticket_id, "pid": plan_id, "ph": plan_hash,
                  "qid": quote_id})).mappings().first()
@@ -360,38 +364,58 @@ class SqlPersistence:
             if row is None:  # 已存在（本节点被恢复重放）：取回既有任务，不再新建
                 row = (await s.execute(text(
                     "SELECT approval_id,plan_hash,status,expires_at FROM approval_tasks "
-                    "WHERE tenant_id=:ten AND ticket_id=:tid AND plan_hash=:ph"),
-                    {"ten": tenant_id, "tid": ticket_id, "ph": plan_hash})).mappings().first()
-        if row is None:  # 并发极端：插入冲突但查询未命中 -> 返回确定性占位，绝不重复建
-            return {"approval_id": aid, "plan_hash": plan_hash, "status": "PENDING", "created": False}
+                    "WHERE tenant_id=:ten AND ticket_id=:tid AND plan_hash=:ph "
+                    "AND plan_id IS NOT DISTINCT FROM CAST(:pid AS uuid) "
+                    "AND quote_id IS NOT DISTINCT FROM CAST(:qid AS uuid)"),
+                    {"ten": tenant_id, "tid": ticket_id, "ph": plan_hash, "pid": plan_id, "qid": quote_id})).mappings().first()
+        if row is None:
+            raise RequestConflict("APPROVAL_NOT_FOUND")
         return {"approval_id": str(row["approval_id"]), "plan_hash": row["plan_hash"],
                 "status": row["status"], "expires_at": row["expires_at"].isoformat(), "created": created}
 
     async def load_and_verify_approval(self, *, approval_id: str, tenant_id: str) -> dict:
         async with tenant_transaction(self.sf, tenant_id) as s:
             row = (await s.execute(text(
-                "SELECT approval_id,status,plan_hash,ticket_id,(expires_at <= now()) AS expired "
-                "FROM approval_tasks WHERE approval_id=:aid"),
-                {"aid": approval_id})).mappings().first()
+                "SELECT approval_id,status,plan_hash,ticket_id,plan_id::text,quote_id::text,(expires_at <= now()) AS expired "
+                "FROM approval_tasks WHERE approval_id=:aid AND tenant_id=:ten"),
+                {"aid": approval_id, "ten": tenant_id})).mappings().first()
         if not row:
             return {"approval_id": approval_id, "status": "REJECTED", "expired": False}
         return {"approval_id": str(row["approval_id"]), "status": row["status"],
                 "plan_hash": row["plan_hash"], "ticket_id": str(row["ticket_id"]),
-                "expired": bool(row["expired"])}
+                "plan_id": row["plan_id"], "quote_id": row["quote_id"], "expired": bool(row["expired"])}
 
     async def decide_approval(self, *, tenant_id: str, approval_id: str, decision: str, reviewer_id: str,
                               reviewer_role: str | None = None, comment: str | None = None,
-                              allowed_roles: list[str] | None = None) -> None:
+                              allowed_roles: list[str] | None = None, ticket_id: str | None = None,
+                              run_id: str | None = None, deferred: bool = False) -> bool:
         """审批决定：可校验审批人角色；只允许 PENDING 且未过期；记录审批人与意见。"""
         roles = [r.strip().lower() for r in (allowed_roles or []) if r and r.strip()]
         if roles and (reviewer_role or "").strip().lower() not in roles:
             raise PermissionError("REVIEWER_ROLE_NOT_ALLOWED")
         async with tenant_transaction(self.sf, tenant_id) as s:
-            await s.execute(text(
-                "UPDATE approval_tasks SET status=:d, reviewer_id=:rv, reviewer_role=:rr, decision_comment=:cm "
-                "WHERE approval_id=:aid AND status='PENDING' AND expires_at > now()"),
-                {"d": decision, "aid": approval_id, "rv": reviewer_id, "rr": reviewer_role, "cm": comment})
-        M.APPROVALS.labels(decision=str(decision)).inc()
+            changed = await s.scalar(text("""
+                UPDATE approval_tasks a SET status=:d, reviewer_id=:rv, reviewer_role=:rr, decision_comment=:cm
+                WHERE a.tenant_id=:ten AND approval_id=:aid AND status='PENDING' AND expires_at>now()
+                  AND (CAST(:tid AS uuid) IS NULL OR a.ticket_id=:tid)
+                  AND (CAST(:rid AS uuid) IS NULL OR EXISTS (
+                      SELECT 1 FROM ticket_runs r JOIN aftersale_tickets t ON t.active_run_id=r.run_id
+                      WHERE r.run_id=:rid AND r.pending_approval_id=a.approval_id
+                        AND r.ticket_id=a.ticket_id AND t.ticket_id=a.ticket_id AND r.tenant_id=a.tenant_id
+                        AND r.status='WAITING_APPROVAL'))
+                RETURNING 1
+            """), {"d": decision, "aid": approval_id, "rv": reviewer_id, "rr": reviewer_role,
+                   "cm": comment, "ten": tenant_id, "tid": ticket_id, "rid": run_id})
+            if changed and run_id:
+                await s.execute(text("""
+                    UPDATE ticket_runs SET job=CAST(:job AS jsonb),status='QUEUED',response=NULL,
+                      lease_until=CASE WHEN NOT :deferred THEN now()+interval '15 seconds' END,updated_at=now()
+                    WHERE run_id=:rid AND tenant_id=:ten
+                """), {"rid": run_id,"ten": tenant_id,"deferred": deferred, "job": _json(
+                    {"kind": "approval", "approval_id": approval_id, "decision": decision})})
+        if changed:
+            M.APPROVALS.labels(decision=str(decision)).inc()
+        return bool(changed)
 
     # ---------------- 退款 ----------------
     async def create_refund_request(self, *, tenant_id: str, ticket_id: str, order_id: str | None,
@@ -404,9 +428,12 @@ class SqlPersistence:
                 "idempotency_key,payload_hash,amount_minor,currency,status) "
                 "VALUES(:rid,:ten,:tid,:oid,:pdd,:ik,:ph,0,:cur,'CREATED') "
                 "ON CONFLICT (tenant_id,idempotency_key) DO UPDATE SET payload_hash=refund_requests.payload_hash "
+                "WHERE refund_requests.payload_hash=excluded.payload_hash AND refund_requests.ticket_id=excluded.ticket_id "
                 "RETURNING refund_request_id"),
                 {"rid": rid, "ten": tenant_id, "tid": ticket_id, "oid": order_id, "pdd": policy_decision_id,
                  "ik": idempotency_key, "ph": payload_hash, "cur": currency})).mappings().first()
+        if not row:
+            raise RequestConflict("IDEMPOTENCY_CONFLICT")
         return str(row["refund_request_id"])
 
     async def insert_quote(self, *, tenant_id: str, refund_request_id: str, quote: dict) -> None:
@@ -437,17 +464,18 @@ class SqlPersistence:
         cid = _uuid()
         payload = kw.get("payload") or {}
         async with tenant_transaction(self.sf, kw["tenant_id"]) as s:
-            await s.execute(text(
+            await fence(s, kw["tenant_id"], kw.get("run_id"))
+            key = kw.get("idempotency_key") or f"{kw.get('authorization_ref') or kw['ticket_id']}:{kw['action']}"
+            created = await s.scalar(text(
                 "INSERT INTO saga_commands(command_id,tenant_id,ticket_id,run_id,operation_id,idempotency_key,"
                 "payload_hash,action,refund_request_id,order_id,quote_id,quote_hash,waybill_no,sku_ids,"
                 "authorization_ref,payload,plan_id,status,attempt_count,priority) "
                 "VALUES(:cid,:ten,:tid,:rid,:opid,:ik,:ph,:act,:rrid,:boid,:qid,:qh,:wbn,CAST(:skus AS text[]),"
                 ":auth,CAST(:pl AS jsonb),:pid,'PREPARED',0,:pri) "
-                "ON CONFLICT (tenant_id,idempotency_key) DO NOTHING"),
+                "ON CONFLICT (tenant_id,idempotency_key) DO NOTHING RETURNING command_id"),
                 {"cid": cid, "ten": kw["tenant_id"], "tid": kw["ticket_id"], "rid": kw.get("run_id"),
                  "opid": _uuid(),
-                 "ik": kw.get("idempotency_key")
-                 or f"{kw.get('authorization_ref') or kw['ticket_id']}:{kw['action']}",
+                 "ik": key,
                  "ph": kw["payload_hash"], "act": kw["action"],
                  "rrid": kw.get("refund_request_id"), "boid": kw.get("order_id"),
                  "qid": kw.get("quote_id"), "qh": kw.get("quote_hash"), "wbn": kw.get("waybill_no"),
@@ -455,6 +483,22 @@ class SqlPersistence:
                  "pid": _uuid_or_none(kw.get("plan_id")),
                  "pri": int(kw.get("priority", 100)),
                  "pl": _json(payload)})
+            if not created:
+                existing = await s.scalar(text("""
+                    SELECT command_id FROM saga_commands WHERE tenant_id=:ten AND idempotency_key=:key
+                      AND ticket_id=:tid AND action=:act AND payload_hash=:ph
+                """), {"ten": kw["tenant_id"], "key": key, "tid": kw["ticket_id"],
+                       "act": kw["action"], "ph": kw["payload_hash"]})
+                if not existing:
+                    raise RequestConflict("IDEMPOTENCY_CONFLICT")
+                return str(existing)
+            if kw.get("refund_request_id"):
+                await s.execute(text("""
+                    UPDATE refund_requests SET status='PREPARED', approval_id=:aid, risk_decision_id=:risk,
+                        version=version+1, updated_at=now()
+                    WHERE tenant_id=:ten AND ticket_id=:tid AND refund_request_id=:rrid AND status='QUOTED'
+                """), {"ten": kw["tenant_id"], "tid": kw["ticket_id"], "rrid": kw["refund_request_id"],
+                       "aid": payload.get("approval_id"), "risk": payload.get("risk_decision_id")})
             await s.execute(text(
                 "INSERT INTO outbox_events(event_id,tenant_id,aggregate_id,event_type,payload,status) "
                 "VALUES(:eid,:ten,:agg,:et,CAST(:p AS jsonb),'PENDING')"),
@@ -464,26 +508,48 @@ class SqlPersistence:
         return cid
 
     # ---------------- Worker 支撑（系统事务） ----------------
-    async def claim_next_command(self) -> dict | None:
+    async def claim_next_command(self, *, command_id: str | None = None) -> dict | None:
         async with system_transaction(self.sf) as s:
             row = (await s.execute(text(
                 "UPDATE saga_commands SET status='CLAIMED', lease_until=now()+interval '60 seconds', "
                 "attempt_count=attempt_count+1 "
                 "WHERE command_id = (SELECT command_id FROM saga_commands "
                 "  WHERE status='PREPARED' AND (next_retry_at IS NULL OR next_retry_at<=now()) "
+                "  AND (CAST(:target AS uuid) IS NULL OR command_id=:target) "
                 "  ORDER BY priority ASC, created_at ASC FOR UPDATE SKIP LOCKED LIMIT 1) "
                 "RETURNING command_id::text,tenant_id,ticket_id::text,run_id::text,action,"
                 "refund_request_id::text,order_id,quote_id::text,quote_hash,waybill_no,sku_ids,"
-                "authorization_ref,idempotency_key,payload_hash,payload,plan_id::text,attempt_count"))).mappings().first()
+                "authorization_ref,idempotency_key,payload_hash,payload,plan_id::text,attempt_count"),
+                {"target": command_id})).mappings().first()
+            if row and row["action"] == "REQUEST_RETURN_REFUND":
+                verified = await s.scalar(text("""
+                    SELECT 1 FROM ticket_runs r JOIN action_plans p
+                     ON p.tenant_id=r.tenant_id AND p.ticket_id=r.ticket_id AND p.plan_id=:plan_id
+                    WHERE r.tenant_id=:tenant_id AND r.ticket_id=:ticket_id AND r.run_id=:run_id
+                      AND r.case_data->>'stage'='PASSED' AND r.case_data->>'order_id'=:order_id
+                      AND r.case_data->'items'=p.plan_json->'items' AND length(r.case_data->>'inspection')>0
+                """), dict(row))
+                return {**row, "return_verified": bool(verified)}
         return dict(row) if row else None
 
     async def mark_command_result(self, *, command_id: str, tenant_id: str, result: dict) -> str:
         status = _map_result_status(result.get("status"))
         async with system_transaction(self.sf) as s:
-            await s.execute(text(
+            changed = await s.scalar(text(
                 "UPDATE saga_commands SET status=:st, lease_until=NULL, last_error=:err "
-                "WHERE command_id=:cid"),
-                {"st": status, "err": result.get("error"), "cid": command_id})
+                "WHERE command_id=:cid AND tenant_id=:ten AND status='CLAIMED' RETURNING 1"),
+                {"st": status, "err": result.get("error"), "cid": command_id, "ten": tenant_id})
+            if not changed:
+                return await s.scalar(text(
+                    "SELECT status FROM saga_commands WHERE command_id=:cid AND tenant_id=:ten"),
+                    {"cid": command_id, "ten": tenant_id}) or "UNKNOWN"
+            await s.execute(text("""
+                UPDATE refund_requests f SET status=:state, updated_at=now(),version=f.version+1
+                FROM saga_commands c WHERE c.command_id=:cid AND c.tenant_id=:ten
+                  AND f.tenant_id=c.tenant_id AND f.refund_request_id=c.refund_request_id
+                  AND f.status IN ('PREPARED','AUTHORIZED','IN_FLIGHT')
+            """), {"state": status if status in ("FAILED_CONFIRMED", "UNKNOWN") else "IN_FLIGHT",
+                   "cid": command_id, "ten": tenant_id})
             if status == "UNKNOWN":
                 await s.execute(text(
                     "INSERT INTO reconciliation_tasks(task_id,tenant_id,ticket_id,refund_request_id,"
@@ -504,33 +570,37 @@ class SqlPersistence:
                 {"eid": _uuid(), "ten": tenant_id, "src": source, "dk": dedup_key, "p": _json(payload)})).first()
         return bool(row)
 
-    async def claim_due_reconciliation(self) -> dict | None:
+    async def claim_due_reconciliation(self, *, command_id: str | None = None) -> dict | None:
         async with system_transaction(self.sf) as s:
             row = (await s.execute(text(
-                "UPDATE reconciliation_tasks SET status='RUNNING', attempt_count=attempt_count+1 "
-                "WHERE task_id = (SELECT task_id FROM reconciliation_tasks WHERE status='PENDING' "
-                "  AND next_run_at<=now() ORDER BY next_run_at FOR UPDATE SKIP LOCKED LIMIT 1) "
+                "UPDATE reconciliation_tasks SET status='RUNNING', attempt_count=attempt_count+1, "
+                "lease_until=now()+interval '90 seconds' "
+                "WHERE task_id = (SELECT task_id FROM reconciliation_tasks WHERE "
+                "(CAST(:target AS uuid) IS NULL OR command_id=:target) AND "
+                "((status='PENDING' AND next_run_at<=now()) OR "
+                "(status='RUNNING' AND (lease_until IS NULL OR lease_until<now()))) "
+                "ORDER BY next_run_at FOR UPDATE SKIP LOCKED LIMIT 1) "
                 "RETURNING task_id::text,tenant_id,ticket_id::text,refund_request_id::text,command_id::text,"
-                "attempt_count,max_attempts,reason"))).mappings().first()
+                "attempt_count,max_attempts,reason"), {"target": command_id})).mappings().first()
         return dict(row) if row else None
 
     async def complete_reconciliation(self, *, task_id: str, status: str, next_run_at_seconds: int = 0) -> None:
         async with system_transaction(self.sf) as s:
             await s.execute(text(
-                "UPDATE reconciliation_tasks SET status=:st, next_run_at=now()+ (:sec || ' seconds')::interval "
+                "UPDATE reconciliation_tasks SET status=:st, lease_until=NULL, next_run_at=now()+ (:sec || ' seconds')::interval "
                 "WHERE task_id=:tid"), {"st": status, "sec": str(next_run_at_seconds), "tid": task_id})
         M.RECONCILIATION.labels(status=str(status)).inc()
 
     async def reconcile_command_result(self, *, command_id: str, result: dict) -> str | None:
-        """权威对账终态收敛：只允许 UNKNOWN 命令按 Finance 权威结果转 CONFIRMED。"""
-        if result.get("status") not in ("SUCCEEDED", "SETTLED"):
+        status = _map_result_status(result.get("status"))
+        if status not in ("CONFIRMED", "FAILED_CONFIRMED"):
             return None
         async with system_transaction(self.sf) as s:
-            row = await s.execute(text(
-                "UPDATE saga_commands SET status='CONFIRMED', lease_until=NULL, last_error=NULL "
-                "WHERE command_id=:cid AND status='UNKNOWN' RETURNING 1"),
-                {"cid": command_id})
-            return "CONFIRMED" if row.first() else None
+            row = await s.scalar(text(
+                "UPDATE saga_commands SET status=:st, lease_until=NULL, last_error=NULL "
+                "WHERE command_id=:cid AND status IN ('UNKNOWN','IN_FLIGHT','RECONCILING') RETURNING 1"),
+                {"cid": command_id, "st": status})
+            return status if row else None
 
     # ---------------- 对账 ----------------
     async def create_reconciliation_task(self, *, tenant_id: str, ticket_id: str, refund_request_id: str | None,
@@ -543,15 +613,15 @@ class SqlPersistence:
                 "status,max_attempts,next_run_at,deadline) "
                 "SELECT :tid,:ten,:tk,:rrid,:cid,:r,'PENDING',10, now(), now() + interval '24 hours' "
                 "WHERE NOT EXISTS (SELECT 1 FROM reconciliation_tasks WHERE tenant_id=:ten AND ticket_id=:tk "
-                "                  AND reason=:r AND status IN ('PENDING','RUNNING')) "
+                "                  AND reason=:r AND command_id IS NOT DISTINCT FROM CAST(:cid AS uuid) AND status IN ('PENDING','RUNNING')) "
                 "RETURNING task_id::text"), {"tid": tid, "ten": tenant_id, "tk": ticket_id,
                                              "rrid": refund_request_id, "cid": command_id, "r": reason})).first()
             if row:
                 return str(row[0])
             existing = (await s.execute(text(
                 "SELECT task_id::text FROM reconciliation_tasks WHERE tenant_id=:ten AND ticket_id=:tk "
-                "AND reason=:r AND status IN ('PENDING','RUNNING') ORDER BY created_at DESC LIMIT 1"),
-                {"ten": tenant_id, "tk": ticket_id, "r": reason})).first()
+                "AND reason=:r AND command_id IS NOT DISTINCT FROM CAST(:cid AS uuid) AND status IN ('PENDING','RUNNING') ORDER BY created_at DESC LIMIT 1"),
+                {"ten": tenant_id, "tk": ticket_id, "r": reason, "cid": command_id})).first()
         return str(existing[0]) if existing else tid
 
     async def ensure_policy_review_task(self, *, tenant_id: str, ticket_id: str, thread_id: str | None,
@@ -565,7 +635,9 @@ class SqlPersistence:
                 "policy_version,reason_code,retrieval_bundle,facts_snapshot,status) "
                 "VALUES(:tid,:ten,:tk,:thr,'v4',:pv,:rc,CAST(:rb AS jsonb),CAST(:fs AS jsonb),'PENDING') "
                 "ON CONFLICT (tenant_id,ticket_id,reason_code,policy_version) DO UPDATE "
-                "SET updated_at=now() RETURNING task_id::text"),
+                "SET updated_at=now(),status='PENDING',resolution=NULL,reviewer_id=NULL,"
+                "retrieval_bundle=excluded.retrieval_bundle,facts_snapshot=excluded.facts_snapshot,"
+                "thread_id=excluded.thread_id RETURNING task_id::text"),
                 {"tid": tid, "ten": tenant_id, "tk": _uuid_or_none(ticket_id), "thr": thread_id,
                  "pv": policy_version, "rc": reason_code, "rb": _json(retrieval_bundle),
                  "fs": _json(facts_snapshot)})).first()
@@ -602,8 +674,28 @@ class SqlPersistence:
                 "UPDATE approval_tasks SET status='EXPIRED' "
                 "WHERE status='PENDING' AND expires_at < now() "
                 "RETURNING approval_id::text, tenant_id, ticket_id::text, plan_hash"))
-            rows = result.mappings().all()
-        return [dict(r) for r in rows]
+            rows = [dict(r) for r in result.mappings()]
+            for row in rows:
+                # Expiry must release the API admission lock on WAITING_APPROVAL.
+                await s.execute(text("""
+                    WITH expired AS (
+                        UPDATE ticket_runs SET status='FAILED',pending_approval_id=NULL,
+                            response=jsonb_build_object('run_id',run_id,'ticket_id',ticket_id,
+                              'run_status','FAILED','response_type','MANUAL'),
+                            version=version+1,updated_at=now()
+                        WHERE tenant_id=:ten AND ticket_id=:tid AND pending_approval_id=:aid
+                            AND status='WAITING_APPROVAL' RETURNING run_id
+                    ), moved AS (
+                        UPDATE aftersale_tickets SET status='MANUAL',event_sequence=event_sequence+1,
+                            version=version+1,updated_at=now()
+                        WHERE tenant_id=:ten AND ticket_id=:tid AND active_run_id IN (SELECT run_id FROM expired)
+                        RETURNING tenant_id,ticket_id,event_sequence
+                    )
+                    INSERT INTO ticket_events(tenant_id,ticket_id,ticket_sequence,event_type,payload)
+                    SELECT tenant_id,ticket_id,event_sequence,'approval_expired',
+                           jsonb_build_object('approval_id',CAST(:aid AS uuid)) FROM moved
+                """), {"ten": row["tenant_id"], "tid": row["ticket_id"], "aid": row["approval_id"]})
+        return rows
 
     async def claim_due_reconciliation_command(self, *, task_id: str) -> dict | None:
         async with system_transaction(self.sf) as s:
@@ -641,6 +733,7 @@ class SqlPersistence:
 
 def _map_result_status(s: str | None) -> str:
     return {
+        'SETTLED': 'CONFIRMED', 'FAILED_CONFIRMED': 'FAILED_CONFIRMED',
         'SUCCEEDED': 'CONFIRMED', 'MANUAL': 'CONFIRMED', 'UNSUPPORTED': 'FAILED_CONFIRMED',
         'ACCEPTED': 'IN_FLIGHT', 'REQUESTED': 'IN_FLIGHT', 'SUBMITTED': 'IN_FLIGHT',
         'HELD': 'CONFIRMED',

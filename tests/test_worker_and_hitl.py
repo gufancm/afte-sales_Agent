@@ -57,7 +57,7 @@ class _NoCapPolicy:
 
 
 def _deps():
-    settings = Settings(_env_file=None, app_env="test", database_url="memory://", llm_model="stub")
+    settings = Settings(workflow_v4_enabled=False, _env_file=None, app_env="test", database_url="memory://", llm_model="stub")
     deps = build_deps(settings)
     deps.llm = StubLLM()  # type: ignore[assignment]
     return deps
@@ -71,6 +71,17 @@ def _state():
             "messages": [{"role": "user", "content": "生鲜坏了，我要退货退款"}]}
 
 
+async def _inspected_return(deps, graph, cfg):
+    first = await graph.ainvoke(_state(), config=cfg)
+    case = first["__interrupt__"][0].value
+    assert case["stage"] == "AWAITING_SHIPMENT"
+    assert not deps.persistence.quotes and not deps.persistence.commands
+    # Direct graph fixture. HTTP tests exercise the role-protected transitions.
+    deps.persistence.runs["r1"] = dict(ticket_id="tk1",tenant_id="tenant_demo",
+                                       case_data={**case,"stage":"PASSED","inspection":"warehouse-1"})
+    return await graph.ainvoke(Command(resume={"return_id":"r1"}), config=cfg)
+
+
 @pytest.mark.asyncio
 async def test_worker_dispatches_refund_command():
     deps = _deps()
@@ -80,7 +91,7 @@ async def test_worker_dispatches_refund_command():
     graph = build_graph(deps, checkpointer=InMemorySaver())
     cfg = {"configurable": {"thread_id": "tk1:r1"}}
 
-    r1 = await graph.ainvoke(_state(), config=cfg)
+    r1 = await _inspected_return(deps, graph, cfg)
     assert "__interrupt__" in r1, "未定义金额上限的退款应触发人工审批"
     approval_id = r1["__interrupt__"][0].value["approval_id"]
     await deps.persistence.decide_approval(tenant_id="tenant_demo", approval_id=approval_id,
@@ -108,7 +119,7 @@ async def test_hitl_interrupt_then_resume():
     graph = build_graph(deps, checkpointer=InMemorySaver())
     cfg = {"configurable": {"thread_id": "tk1:r1"}}
 
-    r1 = await graph.ainvoke(_state(), config=cfg)
+    r1 = await _inspected_return(deps, graph, cfg)
     assert "__interrupt__" in r1, "无上限金额应触发 HITL interrupt"
     approval_id = r1["__interrupt__"][0].value["approval_id"]
 
@@ -127,7 +138,7 @@ async def test_hitl_reject_stops_execution():
     graph = build_graph(deps, checkpointer=InMemorySaver())
     cfg = {"configurable": {"thread_id": "tk1:r2"}}
 
-    r1 = await graph.ainvoke(_state(), config=cfg)
+    r1 = await _inspected_return(deps, graph, cfg)
     approval_id = r1["__interrupt__"][0].value["approval_id"]
     await deps.persistence.decide_approval(tenant_id="tenant_demo", approval_id=approval_id,
                                            decision="REJECTED", reviewer_id="rev1")
@@ -157,7 +168,7 @@ async def test_hitl_resume_does_not_duplicate_approval_required_audit():
     graph = build_graph(deps, checkpointer=InMemorySaver())
     cfg = {"configurable": {"thread_id": "tk-dup:r1"}}
 
-    r1 = await graph.ainvoke(_state(), config=cfg)
+    r1 = await _inspected_return(deps, graph, cfg)
     assert "__interrupt__" in r1
     approval_id = r1["__interrupt__"][0].value["approval_id"]
     assert len([a for a in deps.persistence.audits if a["event"] == "APPROVAL_REQUIRED"]) == 1

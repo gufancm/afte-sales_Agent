@@ -51,6 +51,7 @@ class FulfillmentStatus:
     order_id: str
     reshipment_status: str
     version: str = ""
+    idempotency_key: str | None = None
 
 
 @dataclass
@@ -59,6 +60,7 @@ class DispatchStatus:
     waybill_no: str
     dispatch_status: str
     version: str = ""
+    idempotency_key: str | None = None
 
 
 @dataclass
@@ -99,7 +101,8 @@ class ReadOnlyFinancePort(Protocol):
 # --------------------------------------------------------------------------- #
 class OrderPort(ReadOnlyOrderPort, Protocol):
     async def hold_fulfillment(self, *, tenant_id: str, order_id: str, idempotency_key: str) -> dict: ...
-    async def create_reshipment(self, *, tenant_id: str, order_id: str, sku_ids: list[str], idempotency_key: str) -> dict: ...
+    async def create_reshipment(self, *, tenant_id: str, order_id: str, sku_ids: list[str], idempotency_key: str, quantity: int = 1,
+                                order_line_id: str | None = None) -> dict: ...
 
 
 class LogisticsPort(ReadOnlyLogisticsPort, Protocol):

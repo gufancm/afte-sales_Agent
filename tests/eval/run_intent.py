@@ -54,7 +54,7 @@ def integrity(cases: list[dict]) -> list[str]:
             if not fp.is_file():
                 errs.append("冻结文件缺失：%s" % name)
                 continue
-            got = hashlib.sha256(fp.read_bytes()).hexdigest()
+            got = hashlib.sha256(fp.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
             if got != meta["sha256"]:
                 errs.append("数据已被改动但未重新冻结：%s（冻结 %s… 实际 %s…）—— 改数据后请重新生成 eval_freeze.json"
                             % (name, meta["sha256"][:12], got[:12]))

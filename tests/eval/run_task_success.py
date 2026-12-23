@@ -242,6 +242,8 @@ def offline(verbose: bool, data: pathlib.Path = DATA, tag: str = "") -> int:
 def _req(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
     headers = {"Content-Type": "application/json", "x-tenant-id": "tenant_demo", "x-user-id": "u_demo",
                "x-trace-id": str(uuid.uuid4()), "Idempotency-Key": str(uuid.uuid4())}
+    if path.endswith("/approval"):
+        headers.update({"x-user-id": "eval_reviewer", "x-reviewer-role": "reviewer"})
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req = urllib.request.Request(API + path, data=data, headers=headers, method=method)
     try:
@@ -352,8 +354,7 @@ def live(limit: int, dsn: str | None, verbose: bool, data: pathlib.Path = DATA,
         got_approval = False
         for turn_no, turn in enumerate(c["turns"], start=1):
             body = {"text": turn["user"]}
-            if c["fixture"].get("claim", {}).get("claim_at"):
-                body["claim_at"] = c["fixture"]["claim"]["claim_at"]
+            # Live API timestamps requests itself. Historical claim times are for offline evaluation.
             code, r = _req("POST", f"/api/v1/tickets/{tid}/messages", body)
             last = r
             if code >= 300:

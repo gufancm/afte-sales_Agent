@@ -26,7 +26,7 @@ from app.db.engine import make_engine, make_sessionmaker, system_transaction  # 
 from app.db.persistence import SqlPersistence  # noqa: E402
 from app.domain.enums import Action, Intent, SlotSource  # noqa: E402
 from app.domain.schemas import (  # noqa: E402
-    ActionPlan, ActionProposal, ExtractedSlots, IntentResult, SlotSources,
+    ActionPlan, ActionProposal, DecisionProposal, ExtractedSlots, IntentResult, SlotSources,
 )
 from app.graph.build import build_graph  # noqa: E402
 from app.saga.dispatcher import SagaDispatcher  # noqa: E402
@@ -58,6 +58,13 @@ class StubLLM:
                                                           quantity=SlotSource.USER_STATED,
                                                           product_category=None)),
                     {"request_hash": "x", "response_hash": "y", "usage": {}})
+        if schema_model is DecisionProposal:
+            import json
+            evidence_ids = json.loads(messages[-1]["content"])["evidence_ids"]
+            return DecisionProposal(
+                decision="ALLOW", action="REQUEST_REFUND_ONLY", order_id=self.order_id,
+                amount_minor=1000, sku_ids=[self.sku_id], reason_code=self.reason_code,
+                evidence_ids=evidence_ids), {}
         return (ActionPlan(order_id=self.order_id,
                            actions=[ActionProposal(action=Action.REQUEST_REFUND_ONLY, order_id=self.order_id,
                                                    sku_ids=[self.sku_id], reason_code=self.reason_code)],
@@ -68,6 +75,8 @@ class StubLLM:
 def _summary(result: dict, evidence: dict) -> dict:
     decision = result.get("policy_decision") or {}
     return {"intent": (result.get("intent_result") or {}).get("intent"),
+            "validation": result.get("validated_decision", {}).get("validation_status"),
+            "failures": result.get("validated_decision", {}).get("failure_reasons"),
             "policy": decision.get("decision"), "reason_code": decision.get("reason_code"),
             "risk": result.get("risk_decision"), "status": result.get("response_status"),
             "evidence_status": evidence.get("status"), "evidence_items": len(evidence.get("items") or []),
@@ -79,7 +88,8 @@ async def _run_case(deps, *, label: str, order_id: str, sku_id: str, reason_code
     """跑一条图用例；auto_approve=True 时自动通过 HITL 审批。"""
     deps.llm = StubLLM(order_id=order_id, sku_id=sku_id, reason_code=reason_code)  # type: ignore[assignment]
     ticket = await deps.persistence.create_ticket(tenant_id="tenant_demo", user_id="u_demo",
-                                                  order_id=order_id, intent="UNKNOWN")
+                                                  order_id=order_id, intent="UNKNOWN",
+                                                  workflow_version="v4" if deps.settings.workflow_v4_enabled else "v3")
     tid = ticket["ticket_id"]
     thread_id = f"th_db_{label}"
     run_id = await deps.persistence.create_run(tenant_id="tenant_demo", ticket_id=tid, thread_id=thread_id)
@@ -94,7 +104,7 @@ async def _run_case(deps, *, label: str, order_id: str, sku_id: str, reason_code
         await deps.persistence.decide_approval(tenant_id="tenant_demo", approval_id=approval_id,
                                               decision="APPROVED", reviewer_id="verify")
         result = await graph.ainvoke(Command(resume={"approval_id": approval_id, "decision": "APPROVED"}), config=cfg)
-    evidence = result.get("evidence_bundle") or {}
+    evidence = result.get("retrieval_bundle") or result.get("evidence_bundle") or {}
     print(f"[{label}] graph:", _summary(result, evidence))
     return result, evidence
 
@@ -117,21 +127,30 @@ async def main() -> None:
     # 请求动作不在白名单时必须澄清，不得创建退款申请或资金命令。
     denied, _ = await _run_case(deps, label="apparel_refund_only", order_id="o_1002", sku_id="sku_a1",
                                 reason_code="DAMAGED", text="衣服有质量问题想退款", auto_approve=False)
-    pd_a = denied.get("policy_decision") or {}
-    assert pd_a.get("decision") == "NEED_INFO", "仅退款未获政策授权时应转澄清"
-    assert pd_a.get("reason_code") == "ACTION_NOT_AUTHORIZED_BY_POLICY", pd_a.get("reason_code")
-    assert denied.get("refund_request_id") is None, "未授权动作不得创建退款申请"
-    assert denied.get("response_status") == "WAITING_USER"
-    print("SAFETY_OK 未授权的仅退款 -> 澄清，未产生资金命令")
+    assert not denied.get("refund_request_id") and not denied.get("command_ids")
+    if settings.workflow_v4_enabled:
+        check = denied["validated_decision"]
+        if check["validation_status"] == "MANUAL":
+            assert "EVIDENCE_INCOMPLETE" in check["failure_reasons"] and denied.get("manual_review_task_id")
+        else:
+            assert check["validation_status"] == "REJECTED" and "POLICY_ACTION_NOT_SUPPORTED" in check["failure_reasons"]
+        assert not denied.get("validated_actions")
+    else:
+        assert denied.get("policy_decision", {}).get("reason_code") == "ACTION_NOT_AUTHORIZED_BY_POLICY"
+        assert denied.get("response_status") == "WAITING_USER"
+    print("SAFETY_OK 未授权的仅退款未产生资金命令")
 
     # 用例 B（可执行链路）：未出库订单取消退款 —— 规则明确授权 REQUEST_REFUND_ONLY，
     # 用于验证「图 -> 退款申请 -> Saga 命令 -> Worker 派发 -> 资金终态」全链路。
     result, ev = await _run_case(deps, label="unshipped_cancel", order_id="o_1006", sku_id="sku_a2",
                                  reason_code="NO_LONGER_NEEDED", text="还没发货，我不想要了，退钱吧",
                                  auto_approve=True)
-    pd_b = result.get("policy_decision") or {}
-    assert pd_b.get("decision") == "ALLOW", f"未出库取消退款应判 ALLOW，实际 {pd_b.get('decision')}"
-    assert pd_b.get("reason_code") == "UNSHIPPED_CANCEL_REFUND", pd_b.get("reason_code")
+    if settings.workflow_v4_enabled:
+        assert result.get("validated_decision", {}).get("validation_status") == "VERIFIED", _summary(result, ev)
+        assert result["validated_actions"] == ["REQUEST_REFUND_ONLY"]
+    else:
+        pd_b = result.get("policy_decision") or {}
+        assert pd_b.get("decision") == "ALLOW" and pd_b.get("reason_code") == "UNSHIPPED_CANCEL_REFUND"
     assert ev.get("status") == "OK", "证据应闭合（条款齐全）"
 
     wp = SqlPersistence(make_sessionmaker(make_engine(Settings(database_url=WORKER_DSN))))
@@ -152,7 +171,7 @@ async def main() -> None:
 
     if status not in ("CONFIRMED", "UNKNOWN"):
         # 无常驻 worker（或未被领取）：本地领取并派发
-        command = await wp.claim_next_command()
+        command = await wp.claim_next_command(command_id=result["command_ids"][0])
         assert command, "worker 未领到命令"
         print("claimed:", {"action": command["action"], "refund_request_id": command["refund_request_id"],
                            "quote_id": command["quote_id"], "quote_hash": bool(command["quote_hash"])})

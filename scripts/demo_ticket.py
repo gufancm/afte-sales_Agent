@@ -21,7 +21,7 @@ BASE = os.environ.get("API_BASE", "http://api:8000")
 TENANT = os.environ.get("TENANT_ID", "tenant_demo")
 USER = os.environ.get("USER_ID", "u_demo")
 H = {"x-tenant-id": TENANT, "x-user-id": USER}
-REVIEWER = {"x-tenant-id": TENANT, "x-user-id": "reviewer_1"}
+REVIEWER = {"x-tenant-id": TENANT, "x-user-id": "reviewer_1", "x-reviewer-role": "reviewer"}
 
 
 def show(title: str, obj: object) -> None:

@@ -82,17 +82,33 @@ services:
       CHECKPOINT_SETUP_ON_START: "true"
       # Checkpointer 需要建表权限；aftersale_app 是 RLS 应用角色（public 无 CREATE）。
       # 本地基线复用 owner 角色；生产应新建独立最小权限角色或独立 schema。
-      CHECKPOINT_DATABASE_URL: postgresql://agent_user:change-me@postgres:5432/aftersale
+      CHECKPOINT_DATABASE_URL: ${CHECKPOINT_DATABASE_URL:-postgresql://agent_user:change-me@postgres:5432/aftersale}
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_started}
       migrate: {condition: service_completed_successfully}
     ports: ["8000:8000"]
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready')"]
       interval: 10s
       timeout: 5s
       retries: 12
+    restart: unless-stopped
+
+  agent-worker:
+    build: .
+    command: python -m scripts.run_agent
+    env_file: [.env]
+    environment:
+      WORKER_METRICS_HOST: "0.0.0.0"
+      WORKER_METRICS_PORT: "9102"
+      CHECKPOINT_BACKEND: postgres
+      CHECKPOINT_STRICT: "true"
+      CHECKPOINT_SETUP_ON_START: "true"
+      CHECKPOINT_DATABASE_URL: ${CHECKPOINT_DATABASE_URL:-postgresql://agent_user:change-me@postgres:5432/aftersale}
+    depends_on:
+      postgres: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
     restart: unless-stopped
 
   # Saga Worker：唯一外部写执行者 + 对账回查（§18.10 / §19.1.6）
@@ -100,6 +116,9 @@ services:
     build: .
     command: python scripts/run_worker.py
     env_file: [.env]
+    environment:
+      WORKER_METRICS_HOST: "0.0.0.0"
+      WORKER_METRICS_PORT: "9102"
     depends_on:
       postgres: {condition: service_healthy}
       migrate: {condition: service_completed_successfully}

@@ -3,17 +3,55 @@
 对应设计文档：`docs/ecommerce-aftersale-agent-lld-v3.5.md`（LLD v3.5）。
 本仓库是该 LLD 的**可运行、可 Docker 部署**的实现：意图识别、确定性 Policy Engine、RAG 证据闭包、
 LangGraph 工作流、Saga/Outbox + Worker、MCP 端口与 Mock、API/SSE、数据库迁移与测试。
-V4.0 增量重构已内置：`WORKFLOW_V4_ENABLED=true` 时新工单固定 `workflow_version=v4` 并启用九节点图；
+新工单默认采用 V4 九节点工作流，创建时固定 `workflow_version=v4`。
 既有 V3 工单继续按原 V3 图与 Checkpoint 恢复，不受全局开关影响。
 
 > 免责：**实施基线**，非生产验证系统。接入真实资金系统前必须完成迁移执行、故障恢复与财务对账验证；
 > 默认 `FINANCE_REAL_WRITES_ENABLED=false`（外部资金写禁用）。
 
+## 工单与审批升级
+
+本版对新建工单和新消息增加租户与用户限额。调用方收到 429 后按 `Retry-After` 重试并复用幂等键。模型执行预算和备用模型配置见[运行说明](docs/production-operations.md)。
+
+更新时先暂停旧 API 和 Worker 的写入。用迁移角色执行 `python scripts/migrate.py` 至
+[0029](migrations/sql/0029_admission.sql)，然后一起升级 API、Agent Worker 和 Saga Worker。
+生产环境强制使用异步队列，需同时启动两个后台进程。升级前请阅读[部署配置、操作流程与验收说明](docs/production-operations.md)。
+本版本使用 PostgreSQL 15+ 的唯一索引语法，Compose 使用 PostgreSQL 16。
+若旧库缺失迁移记录，请先核实是否已经完整应用 0001 至 0025。
+升级会根据已有命令和唯一待审批任务补齐关联。有多个候选任务或缺少检查点的旧工单需人工核实。
+
+- **版本**。默认启用 V4。旧环境若显式设置了 `WORKFLOW_V4_ENABLED=false`，升级时请改成 `true`。这个开关只影响新工单。V4 使用已发布政策库复核模型提案，先冻结计划和财务报价，再执行风控和人工审批。财务报价与提案金额不一致时停止执行。报价或冻结计划更换后审批不复用。
+- **资金**。保留 `FINANCE_REAL_WRITES_ENABLED=false`。HTTP 财务端口默认禁止报价预占和执行退款。开发和测试环境仅对 Compose 的 `http://mcp-mock:9100` 放行模拟写入。纯内存模式只操作模拟对象。
+- **工单 API**。建单和追加消息支持 `Idempotency-Key`，消息也可使用 `message_id` 作为回退键。同键同内容复用已有记录，内容冲突返回 409。追加消息可带 `If-Match`。排队、执行、待审批或退货处理期间不接受新一轮消息。申请时间由服务端记录，公开消息接口传入 `claim_at` 会返回 422。历史时效测试使用离线评测。
+- **访问**。JWT 必须包含 `iss`、`tenant_id`、`sub`、`exp`。生产部署应设置 `APP_ENV=production`、独立的 `JWT_SECRET` 和 `CHECKPOINT_STRICT=true`。普通用户仅可查看和操作自己的工单。审核员可查看同租户工单，不能审批本人申请。角色从已校验 JWT 的 `roles` 列表或 `role` 字符串读取。`APPROVAL_ALLOWED_ROLES` 默认 `reviewer,finance`，留空关闭审批。开发和测试环境支持模拟身份请求头。
+- **工作台**。打开 [售后工作台](http://localhost:8000/api/v1/review)，使用现有身份服务签发的审核员令牌。页面可筛选最近的工单、查看动作和报价、填写意见并批准或拒绝待审批申请。按状态和权限筛选后分页展示，支持人工领取、转交、回复、结案、仓库质检及财务复查。令牌只在当前页面内存中使用。
+- **异步结果**。首次返回 `WAITING_EXTERNAL` 表示等待外部结果。Worker 周期性核实，写回运行、工单和 `business_result` 事件。迟到回执不会覆盖更新一轮的工单状态。命令结果未知时进入对账，审批超时后转人工。
+- **验证**。开发、容器和 CI 共用 `requirements.lock`。更新依赖时按文件头的命令重新生成。运行 `python -m pytest -q` 和 `python tests/eval/run_all.py`。对迁移完成的临时库，可设置 `TEST_REQUEST_DSN`（Worker 的 SQLAlchemy DSN）和 `CHECKPOINT_TEST_DSN`（具有建表权限的 PostgreSQL DSN）。`scripts/verify_db_saga_safety.py` 仅用于隔离测试库，它会清理专项模拟数据。
+
+## 多轮对话
+
+待补充信息的售后事项可以临时挂起并查询物流。回复“继续刚才的申请”可回到原订单补充信息。每个工单保留一项挂起草稿，审批和执行权限不会随草稿恢复。
+
+连续请求使用同一 `ticket_id`，调用 `POST /api/v1/tickets/{ticket_id}/messages`。每轮使用新的 `message_id`，同一轮重试沿用原值。切换 `thread_id` 不会清空工单上下文。不同订单建议分别建单。
+
+| 用户输入 | 工作流行为 |
+|---|---|
+| 我要退款 | 若缺少订单号，返回 `WAITING_USER` 并追问 |
+| o_1001 | 结合待处理诉求查询订单，继续处理 |
+| 订单号说错了，是 o_1002 | 清除旧订单相关的商品、运单、原因、数量和金额，重新核实订单归属 |
+| 数量改为两件 | 更正数量并复核订单明细 |
+| 不退款了，改查物流 | 沿用当前订单，清除退款字段，走查询流程 |
+
+上表展示各类追问的独立示例，仅适用于仍可接收消息的工单。运行中和待审批时不接受新一轮消息。改口或停止收集信息不会撤销已提交的命令。
+资格咨询后仅补信息仍按咨询处理。多个候选订单或诉求无法唯一确定时，先让用户确认。
+
+[对话合并逻辑](app/graph/dialogue.py) 将工单草稿与本轮状态一起提交到 `aftersale_tickets.dialogue_state`。仅在等待补充时保留未完成诉求及其字段，结束后最多保留订单号。订单归属、可退金额、报价和审批授权必须重新核实。
+旧工单不会从聊天记录自动补写执行意图。关闭大模型时仍按原有规则转人工。运行 `python -m pytest -q tests/test_dialogue.py tests/test_request_lifecycle.py` 可验证。
+
 详细部署与实测见 **`docs/DEPLOYMENT.md`**。
 
 
 ![python](https://img.shields.io/badge/python-3.12-blue)
-![tests](https://img.shields.io/badge/tests-314%20passed-brightgreen)
 ![docker](https://img.shields.io/badge/docker-compose-2496ED)
 ![observability](https://img.shields.io/badge/metrics-prometheus-orange)
 ![coverage](docs/coverage.svg)
@@ -93,6 +131,7 @@ aftersale-agent/
   migrations/sql/            # 0001..0023（…→记忆系统→V4 政策核实任务）
   scripts/
     migrate.py               # 幂等迁移（schema_migrations 记录 + 旧库 bootstrap）
+    run_agent.py             # 异步执行工单和恢复检查点
     run_worker.py            # Saga Worker：命令派发 + 对账回查（§18.10/§19.1.6）
     smoke_e2e.py             # 本地无 DB 冒烟（API + 退款 Saga）
     verify_db_saga.py        # DB 版端到端（真实 Postgres + pg RAG + Worker）
@@ -111,7 +150,7 @@ aftersale-agent/
 
 ```bash
 python -m venv .venv && . .venv/Scripts/activate      # Windows
-pip install -r requirements.txt                        # 直连 PyPI 超时可用 -i 清华镜像
+pip install -r requirements.txt -c requirements.lock                        # 直连 PyPI 超时可用 -i 清华镜像
 set APP_ENV=test
 python -m uvicorn app.main:app --port 8000
 ```
@@ -124,7 +163,7 @@ python -m uvicorn app.main:app --port 8000
 cp .env.example .env      # 如需接 LLM 再填 LLM_*（模型名可留空）
 docker compose build
 docker compose up -d
-docker compose ps         # postgres/redis/api/mcp-mock healthy；worker Up；migrate Exited(0)
+docker compose ps         # postgres/redis/api/mcp-mock healthy；agent-worker 和 worker Up；migrate Exited(0)
 ```
 
 组件、迁移机制、角色与 RLS、验证清单、故障排查见 `docs/DEPLOYMENT.md`。
@@ -132,7 +171,7 @@ docker compose ps         # postgres/redis/api/mcp-mock healthy；worker Up；mi
 ## 接入 LLM（OpenAI 兼容）
 
 只改环境变量、不改代码：`.env` 填 `LLM_BASE_URL`（含 `/v1`）、`LLM_API_KEY`、`LLM_MODEL`，
-改完 `docker compose up -d api worker` 即生效（`GET /ready` 的 `llm_enabled` 变为 true，
+改完 `docker compose up -d api agent-worker worker` 即生效（`GET /ready` 的 `llm_enabled` 变为 true，
 `startup_violations` 返回阻断项供探活）。默认 Chat Completions + `response_format=json_schema`(strict)，
 也支持 `LLM_API_STYLE=responses`；`LLM_MODEL` 留空 -> `LLM_DISABLED`（只读/转人工，不自动处置）。
 
@@ -222,7 +261,7 @@ curl -X POST http://localhost:8000/api/v1/tickets/<ticket_id>/messages \
 
 # 审批（HITL：interrupt 后 Command(resume=...) 恢复）
 curl -X POST http://localhost:8000/api/v1/tickets/<ticket_id>/approval \
-  -H "X-Tenant-Id: tenant_demo" -H "X-User-Id: reviewer_1" \
+  -H "X-Tenant-Id: tenant_demo" -H "X-User-Id: reviewer_1" -H "X-Reviewer-Role: reviewer" \
   -H "Content-Type: application/json" \
   -d '{"approval_id":"<approval_id>","decision":"APPROVED"}'
 
@@ -408,7 +447,7 @@ docker compose run --rm api python scripts/demo_ticket.py           # 建单->�
 ## CI 与覆盖率
 
 - **CI（GitHub Actions）**：`.github/workflows/ci.yml`，四个 Job ——
-  `test`（`pip install -r requirements.txt` → `pytest --cov=app ... --cov-fail-under=70` → 生成覆盖率徽章 → Job Summary → 上传产物）、
+  `test`（`pip install -r requirements.txt -c requirements.lock` → `pytest --cov=app ... --cov-fail-under=70` → 生成覆盖率徽章 → Job Summary → 上传产物）、
   `eval-offline`（E6/E9/E1/E28 离线评测，门槛不达标即失败）、
   `docker-build`（`docker compose build api worker migrate mcp-mock`）、
   `docker-e2e`（真实 Postgres + Worker + MCP Mock：`verify_db_saga.py` + HTTP 冒烟；LLM 关闭、RAG 走内存条款）。
@@ -454,8 +493,8 @@ docker compose run --rm api python scripts/demo_ticket.py           # 建单->�
 - CI 与覆盖率已落地（2026-10-26，2026-11-02 四 Job 全绿）：GitHub Actions 四 Job（测试+覆盖率门槛 / 离线评测 /
   镜像构建 / DB 端到端 + HTTP 冒烟）；覆盖率徽章零外部依赖自动生成。
   仓库已发布：`https://github.com/gufancm/afte-sales_Agent`，CI 见 Actions 页。详见 `docs/ci.md`。
-- 检索离线评测（recall@k/MRR/nDCG）与金标集：本轮明确暂缓，项目收尾统一测评。
-- HITL 检查点当前为进程内 `InMemorySaver` → API 单副本；多副本需 PostgresSaver/RedisSaver。
+- 检索离线评测见 [E8 检索报告](reports/e8-retrieval-2026-10-29.md)，模型或语料变更后需重新测量。
+- Compose 使用 PostgreSQL 检查点。多副本部署时核对 `/ready` 的 `checkpointer_durable`。
 - Outbox Relay 已落地（Worker `mark_outbox_published`）；评测金标集、SLO 校准、许可证见 LLD v3.5 第 14/17 章。
-- 审批检查点仍为进程内 `InMemorySaver`（多副本需 PostgresSaver/RedisSaver）；多渠道分发目前写审计，接入真实短信/邮件网关需实现 `Notifier` 端口。
+- 多渠道分发目前写审计，接入真实短信/邮件网关需实现 `Notifier` 端口。
 - `/metrics` 为进程内指标注册表（单副本抓取）；多副本应改集中式（Pushgateway / OTel Collector）。

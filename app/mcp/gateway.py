@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from pydantic import BaseModel, ValidationError
@@ -176,6 +176,7 @@ class _ReshipmentStatusIn(BaseModel):
     order_id: str
     reshipment_status: str
     version: str = ""
+    idempotency_key: str | None = None
 
 
 class _DispatchStatusIn(BaseModel):
@@ -183,6 +184,7 @@ class _DispatchStatusIn(BaseModel):
     waybill_no: str
     dispatch_status: str
     version: str = ""
+    idempotency_key: str | None = None
 
 
 class _QuoteIn(BaseModel):
@@ -209,6 +211,7 @@ class _InterceptIn(BaseModel):
     model_config = {"extra": "ignore"}
     intercept_command_status: str = "UNKNOWN"
     waybill_no: str | None = None
+    idempotency_key: str | None = None
 
 
 def _mapping(obj: Any, tool: str) -> dict:
@@ -248,12 +251,14 @@ def validate_logistics(raw: Any) -> LogisticsSnapshot:
 
 def validate_reshipment_status(raw: Any) -> FulfillmentStatus:
     m: _ReshipmentStatusIn = _validate(_ReshipmentStatusIn, raw, "oms.get_reshipment_status")  # type: ignore[assignment]
-    return FulfillmentStatus(order_id=m.order_id, reshipment_status=m.reshipment_status, version=m.version)
+    return FulfillmentStatus(order_id=m.order_id, reshipment_status=m.reshipment_status,
+                             version=m.version, idempotency_key=m.idempotency_key)
 
 
 def validate_dispatch_status(raw: Any) -> DispatchStatus:
     m: _DispatchStatusIn = _validate(_DispatchStatusIn, raw, "tms.get_dispatch_status")  # type: ignore[assignment]
-    return DispatchStatus(waybill_no=m.waybill_no, dispatch_status=m.dispatch_status, version=m.version)
+    return DispatchStatus(waybill_no=m.waybill_no, dispatch_status=m.dispatch_status,
+                          version=m.version, idempotency_key=m.idempotency_key)
 
 
 def validate_finance(raw: Any) -> FinanceSnapshot:

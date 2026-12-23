@@ -16,23 +16,58 @@ class Settings(BaseSettings):
     api_host: str = "0.0.0.0"
     api_port: int = 8000
     log_level: str = "INFO"
-    workflow_v4_enabled: bool = False
+    workflow_v4_enabled: bool = True
+    agent_async_enabled: bool = False
+    api_user_per_minute: int = Field(default=120, ge=1)
+    api_tenant_per_minute: int = Field(default=1200, ge=1)
+    agent_tenant_capacity: int = Field(default=100, ge=1)
+    llm_run_token_budget: int = Field(default=65536, ge=1)
+    llm_run_call_limit: int = Field(default=12, ge=1)
+    llm_fallback_model: str = ""
+    agent_lease_seconds: int = Field(default=90, ge=6, le=900)
+    agent_run_timeout_seconds: int = Field(default=180, ge=5, le=1800)
+    reshipment_writes_enabled: bool = False
+    intercept_writes_enabled: bool = False
+    expedite_writes_enabled: bool = False
+    warehouse_role: str = "warehouse"
+    mcp_service_token: str = Field(default="", repr=False)
+
+    @property
+    def deferred(self):
+        return self.agent_async_enabled or self.app_env not in ("development", "test")
+
+    def allow_write(self, endpoint, enabled):
+        return enabled or (self.app_env in ("development", "test")
+                           and endpoint.rstrip("/") == "http://mcp-mock:9100")
+
+    def check_deployment(self):
+        if self.app_env in ("development", "test"):
+            return
+        if (self.checkpoint_backend != "postgres" or not self.checkpoint_strict
+                or self.database_url.startswith("memory") or not self.checkpoint_database_url):
+            raise RuntimeError("Production requires Postgres and dedicated strict checkpoints")
+        if not self.worker_database_url or self.worker_database_url == self.database_url:
+            raise RuntimeError("Dedicated Worker credentials required")
+        if not self.mcp_service_token or any(not url.startswith("https://") for url in
+                (self.oms_mcp_url, self.tms_mcp_url, self.finance_mcp_url)):
+            raise RuntimeError("Production MCP services require HTTPS and credentials")
+
 
     # ---- 数据库 ----
-    database_url: str = "postgresql+asyncpg://agent_user:change-me@localhost:5432/aftersale"
+    database_url: str = Field(default="postgresql+asyncpg://agent_user:change-me@localhost:5432/aftersale", repr=False)
     db_pool_min: int = 5
     db_pool_max: int = 30
     db_statement_timeout_ms: int = 5000
     db_lock_timeout_ms: int = 3000
     # Worker 使用独立角色连接（可含 BYPASSRLS，用于跨租户领取命令/对账）；留空则复用 database_url
-    worker_database_url: str = ""
+    worker_database_url: str = Field(default="", repr=False)
 
     # ---- LangGraph Checkpointer（HITL 暂停点持久化，§18.3）----
     # memory   = 进程内 InMemorySaver（单进程/测试）
     # postgres = PostgresSaver（跨重启、多副本可恢复；需 psycopg + 同步 DSN）
     checkpoint_backend: Literal["memory", "postgres"] = "memory"
     # 留空 -> 由 database_url 派生（去掉 +asyncpg 驱动前缀）
-    checkpoint_database_url: str = ""
+    checkpoint_database_url: str = Field(default="", repr=False)
     # True: Checkpointer 不可用即拒绝启动；False: 降级 InMemorySaver 并告警
     checkpoint_strict: bool = False
     # 启动时自动建表（本地/首次部署）；生产可交由迁移任务
@@ -41,16 +76,16 @@ class Settings(BaseSettings):
     checkpoint_setup_timeout_s: float = 15.0
 
     # ---- Redis ----
-    redis_url: str = "redis://localhost:6379/0"
+    redis_url: str = Field(default="redis://localhost:6379/0", repr=False)
 
     # ---- Auth ----
-    jwt_secret: str = "change-me-in-secrets"
+    jwt_secret: str = Field(default="change-me-in-secrets", repr=False)
     jwt_alg: str = "HS256"
     jwt_issuer: str = "aftersale-agent"
 
     # ---- LLM ----
     llm_base_url: str = "https://api.openai.com/v1"
-    llm_api_key: str = "replace-me"
+    llm_api_key: str = Field(default="replace-me", repr=False)
     llm_model: str = ""
     llm_api_style: Literal["chat_completions", "responses"] = "chat_completions"
     llm_context_window: int = 32768
@@ -65,14 +100,14 @@ class Settings(BaseSettings):
     llm_temperature: float = 0.0
     llm_top_p: float = 1.0
     # 透传给 OpenAI 兼容端点的额外请求体（JSON 字符串），例如百炼关思考：{"enable_thinking": false}
-    llm_extra_body: str = ""
+    llm_extra_body: str = Field(default="", repr=False)
     llm_safety_margin_tokens: int = 2048
     llm_intent_confidence_threshold: float = 0.6
     # 意图识别工程化：规则快路径 + 两级模型路由（简单问题小模型 / 复杂问题大模型）
     llm_intent_fastpath_enabled: bool = True
     llm_model_small: str = ""
     llm_small_base_url: str = ""
-    llm_small_api_key: str = ""
+    llm_small_api_key: str = Field(default="", repr=False)
     llm_small_max_output_tokens: int = 0
     llm_small_context_window: int = 0
     llm_intent_small_model_enabled: bool = True
@@ -87,8 +122,8 @@ class Settings(BaseSettings):
     planner_max_replans: int = 1
 
     # ---- 审批（HITL）治理 ----
-    # 允许审批的角色（逗号分隔，小写）；留空 = 不限制角色（本地联调）
-    approval_allowed_roles: str = ""
+    # 允许审批的角色（逗号分隔，小写）；留空时关闭审批权限
+    approval_allowed_roles: str = "reviewer,finance"
     # ---- Worker 租约回收：命令租约过期后回收为 UNKNOWN 的最大尝试次数 ----
     worker_command_max_attempts: int = 3
     # ---- 风控维度（频次 / 累计 / 名单）----
@@ -112,7 +147,7 @@ class Settings(BaseSettings):
     rag_rerank_enabled: bool = True
     rerank_base_url: str = ""
     rerank_model: str = "BAAI/bge-reranker-v2-m3"
-    rerank_api_key: str = ""
+    rerank_api_key: str = Field(default="", repr=False)
     rerank_timeout_ms: int = 60000
     # 查询变换：多查询改写 + HyDE（LLM；失败自动降级为单查询）
     # off      = 永不触发（推荐：政策证据由 required_clause_ids 精确补齐时，零成本零延迟）
@@ -149,7 +184,7 @@ class Settings(BaseSettings):
 
     # ---- Embeddings（OpenAI 兼容；用于 policy_chunks.embedding 与 Dense 检索）----
     embedding_base_url: str = ""
-    embedding_api_key: str = ""
+    embedding_api_key: str = Field(default="", repr=False)
     embedding_model: str = ""
     embedding_dim: int = 1024
 
@@ -174,6 +209,8 @@ class Settings(BaseSettings):
 
     # ---- Worker ----
     worker_poll_interval_ms: int = 500
+    worker_metrics_host: str = "127.0.0.1"
+    worker_metrics_port: int = Field(default=0, ge=0, le=65535)
     outbox_poll_interval_ms: int = 500
 
     # ---- 图节点级重试（LangGraph RetryPolicy）----
@@ -205,6 +242,13 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------
     # 派生状态与启动校验（LLD §2.2 / §19.9）
     # ------------------------------------------------------------------
+    @property
+    def http_finance_writes_allowed(self) -> bool:
+        return self.finance_real_writes_enabled or (
+            self.app_env in {"development", "test"}
+            and self.finance_mcp_url.rstrip("/") == "http://mcp-mock:9100"
+        )
+
     @property
     def embeddings_enabled(self) -> bool:
         return bool(self.embedding_model)

@@ -250,8 +250,10 @@ async def test_response_composer_uses_rule_bound_template_only():
 # --------------------------------------------------------------------------- #
 # 6) 图结构
 # --------------------------------------------------------------------------- #
-def test_graph_has_twelve_nodes_and_no_reconciliation_node():
-    graph = build_graph(_deps())
+def test_legacy_graph_has_twelve_nodes_and_no_reconciliation_node():
+    deps = _deps()
+    deps.settings.workflow_v4_enabled = False
+    graph = build_graph(deps)
     names = {n for n in graph.get_graph().nodes if not n.startswith("__")}
     assert len(names) == 12
     assert "reconciliation_scheduler" not in names

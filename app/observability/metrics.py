@@ -6,6 +6,8 @@
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from prometheus_client import Gauge, start_http_server
 from prometheus_client import (CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Histogram,
                                generate_latest)
 
@@ -69,3 +71,33 @@ def render() -> bytes:
 
 def content_type() -> str:
     return CONTENT_TYPE_LATEST
+
+
+JOBS = Counter("aftersale_graph_jobs_total", "Graph jobs by outcome", ["outcome"], registry=REGISTRY)
+RECOVERY = Counter("aftersale_graph_recoveries_total", "Expired graph jobs recovered", registry=REGISTRY)
+BACKLOG = Gauge("aftersale_backlog", "Latest global work counts", ["kind"], registry=REGISTRY)
+WORKER_AGE = Gauge("aftersale_worker_age_seconds", "Age of last heartbeat", ["service"], registry=REGISTRY)
+
+ADMISSION_REJECTS = Counter("aftersale_admission_rejected_total", "Rejected new work", ["reason"], registry=REGISTRY)
+MODEL_LIMIT = Counter("aftersale_model_budget_exhausted_total", "Model budget exhausted", ["kind"], registry=REGISTRY)
+MODEL_FALLBACK = Counter("aftersale_model_fallback_total", "Fallback model attempts", registry=REGISTRY)
+
+STORAGE_READY = Gauge("aftersale_storage_ready", "Store and checkpointer probe result", registry=REGISTRY)
+JOB_SECONDS = Histogram("aftersale_job_duration_seconds", "Worker graph processing time",
+                        buckets=(0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 180), registry=REGISTRY)
+
+
+@contextmanager
+def worker_exporter(settings):
+    """Each worker process has its own registry. Never publish it on a host port by default."""
+    if not settings.worker_metrics_port:
+        yield
+        return
+    server, thread = start_http_server(settings.worker_metrics_port, addr=settings.worker_metrics_host,
+                                       registry=REGISTRY)
+    try:
+        yield
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

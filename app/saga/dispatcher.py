@@ -2,6 +2,8 @@
 从 outbox/saga_commands 领取 PREPARED，调用 MCP 写工具；超时记 UNKNOWN，绝不盲重试。"""
 from __future__ import annotations
 
+import json
+
 import asyncio
 from typing import Any
 
@@ -18,6 +20,8 @@ class SagaDispatcher:
         action = command["action"]
         tenant_id = command["tenant_id"]
         idem = command["idempotency_key"]
+        if action == "REQUEST_RETURN_REFUND" and not command.get("return_verified"):
+            return {"status":"FAILED_CONFIRMED", "error":"INSPECTION_REQUIRED"}
         if action in ("REQUEST_REFUND_ONLY", "REQUEST_RETURN_REFUND"):
             return await self.finance.execute_refund(
                 tenant_id=tenant_id, refund_request_id=command.get("refund_request_id", ""),
@@ -32,12 +36,14 @@ class SagaDispatcher:
             return await self.logistics.expedite_delivery(tenant_id=tenant_id,
                                                           waybill_no=command.get("waybill_no") or "", idempotency_key=idem)
         if action == "CREATE_RESHIPMENT":
-            sku_ids = command.get("sku_ids")
-            if not sku_ids:
-                pl = command.get("payload")
-                sku_ids = pl.get("sku_ids") if isinstance(pl, dict) else []
-            return await self.orders.create_reshipment(tenant_id=tenant_id, order_id=command.get("order_id") or "",
-                                                       sku_ids=list(sku_ids or []), idempotency_key=idem)
+            payload = command.get("payload") or {}
+            if isinstance(payload, str):
+                payload = json.loads(payload)
+            return await self.orders.create_reshipment(
+                tenant_id=tenant_id, order_id=command.get("order_id") or "",
+                sku_ids=list(command.get("sku_ids") or payload.get("sku_ids") or []),
+                quantity=int(payload.get("quantity") or 1), order_line_id=payload.get("order_line_id"),
+                idempotency_key=idem)
         if action == "ESCALATE_MANUAL":
             return {"status": "MANUAL"}
         # 未知动作：不执行，返回人工

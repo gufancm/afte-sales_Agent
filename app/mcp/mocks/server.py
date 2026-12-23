@@ -120,7 +120,8 @@ async def oms_hold(body: dict) -> dict:
 @app.post("/oms/create_reshipment")
 async def oms_reship(body: dict) -> dict:
     return await oms.create_reshipment(tenant_id=_tenant(body), order_id=body["order_id"],
-                                       sku_ids=body.get("sku_ids", []), idempotency_key=body["idempotency_key"])
+                                       sku_ids=body.get("sku_ids", []), quantity=body.get("quantity",1),
+                                       order_line_id=body.get("order_line_id"),idempotency_key=body["idempotency_key"])
 
 
 @app.post("/tms/get_tracking_info")

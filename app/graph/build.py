@@ -24,7 +24,7 @@ RESPOND = "response_composer"
 
 
 def build_graph(deps: Deps, checkpointer=None):
-    if getattr(deps.settings, "workflow_v4_enabled", False):
+    if getattr(deps.settings, "workflow_v4_enabled", True):
         return build_v4_graph(deps, checkpointer)
     g = StateGraph(AgentState)
 

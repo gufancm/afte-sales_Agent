@@ -7,7 +7,6 @@ HTTP 状态码统一映射为结构化异常：404 -> ToolNotFound、401/403 -> 
 from __future__ import annotations
 
 import asyncio
-from typing import Any
 
 import httpx
 
@@ -32,10 +31,10 @@ _CONNECT_ATTEMPTS = 4
 _CONNECT_BACKOFF_S = 0.5
 
 
-async def _post(base_url: str, path: str, payload: dict, timeout_s: float) -> dict:
+async def _post(base_url: str, path: str, payload: dict, timeout_s: float, token: str = "") -> dict:
     for attempt in range(1, _CONNECT_ATTEMPTS + 1):
         try:
-            async with httpx.AsyncClient(timeout=timeout_s) as c:
+            async with httpx.AsyncClient(timeout=timeout_s, headers={"Authorization":f"Bearer {token}"} if token else {}) as c:
                 r = await c.post(f"{base_url}{path}", json=payload)
             break
         except (httpx.ConnectError, httpx.ConnectTimeout):
@@ -53,99 +52,117 @@ async def _post(base_url: str, path: str, payload: dict, timeout_s: float) -> di
 
 class HttpOMS:
     def __init__(self, base_url: str, *, timeout_s: float = 15.0,
-                 client: httpx.AsyncClient | None = None) -> None:
+                 client: httpx.AsyncClient | None = None, token: str = "", reship: bool = False) -> None:
         self.base_url = base_url.rstrip("/")
         self._timeout_s = timeout_s
+        self._token = token
         self._client = client
+        self._reship = reship
 
     async def get_order_detail(self, *, tenant_id: str, order_id: str) -> OrderSnapshot:
         data = await _post(self.base_url, "/oms/get_order_detail",
-                           {"tenant_id": tenant_id, "order_id": order_id}, self._timeout_s)
+                           {"tenant_id": tenant_id, "order_id": order_id}, self._timeout_s, self._token)
         return OrderSnapshot(**data)
 
     async def get_buyer_refund_stats(self, *, tenant_id: str, order_id: str) -> RefundStats:
         data = await _post(self.base_url, "/oms/get_buyer_refund_stats",
-                           {"tenant_id": tenant_id, "order_id": order_id}, self._timeout_s)
+                           {"tenant_id": tenant_id, "order_id": order_id}, self._timeout_s, self._token)
         return RefundStats(**data)
 
     async def get_reshipment_status(self, *, tenant_id: str, order_id: str) -> FulfillmentStatus:
         data = await _post(self.base_url, "/oms/get_reshipment_status",
-                           {"tenant_id": tenant_id, "order_id": order_id}, self._timeout_s)
+                           {"tenant_id": tenant_id, "order_id": order_id}, self._timeout_s, self._token)
         return FulfillmentStatus(**data)
 
     async def hold_fulfillment(self, *, tenant_id: str, order_id: str, idempotency_key: str) -> dict:
-        return await _post(self.base_url, "/oms/hold_fulfillment",
-                           {"tenant_id": tenant_id, "order_id": order_id,
-                            "idempotency_key": idempotency_key}, self._timeout_s)
+        return {"status":"FAILED_CONFIRMED","error":"HOLD_FULFILLMENT_DISABLED"}
+
 
     async def create_reshipment(self, *, tenant_id: str, order_id: str, sku_ids: list[str],
-                                idempotency_key: str) -> dict:
+                                idempotency_key: str, quantity: int = 1,
+                                order_line_id: str | None = None) -> dict:
+        if not self._reship:
+            return {"status": "FAILED_CONFIRMED", "error": "CREATE_RESHIPMENT_DISABLED"}
         return await _post(self.base_url, "/oms/create_reshipment",
-                           {"tenant_id": tenant_id, "order_id": order_id, "sku_ids": sku_ids,
-                            "idempotency_key": idempotency_key}, self._timeout_s)
+                           {"tenant_id": tenant_id, "order_id": order_id, "sku_ids": sku_ids, "quantity":quantity, "order_line_id":order_line_id,
+                            "idempotency_key": idempotency_key}, self._timeout_s, self._token)
 
 
 class HttpTMS:
-    def __init__(self, base_url: str, *, timeout_s: float = 15.0) -> None:
+    def __init__(self, base_url: str, *, timeout_s: float = 15.0, token: str = "",
+                 intercept: bool = False, expedite: bool = False) -> None:
+        self._intercept, self._expedite = intercept, expedite
         self.base_url = base_url.rstrip("/")
         self._timeout_s = timeout_s
+        self._token = token
 
     async def get_tracking_info(self, *, tenant_id: str, order_id: str,
                                 waybill_no: str | None) -> LogisticsSnapshot:
         data = await _post(self.base_url, "/tms/get_tracking_info",
                            {"tenant_id": tenant_id, "order_id": order_id,
-                            "waybill_no": waybill_no}, self._timeout_s)
+                            "waybill_no": waybill_no}, self._timeout_s, self._token)
         return LogisticsSnapshot(**data)
 
     async def get_dispatch_status(self, *, tenant_id: str, waybill_no: str) -> DispatchStatus:
         data = await _post(self.base_url, "/tms/get_dispatch_status",
-                           {"tenant_id": tenant_id, "waybill_no": waybill_no}, self._timeout_s)
+                           {"tenant_id": tenant_id, "waybill_no": waybill_no}, self._timeout_s, self._token)
         return DispatchStatus(**data)
 
     async def intercept_parcel(self, *, tenant_id: str, waybill_no: str, idempotency_key: str) -> dict:
+        if not self._intercept:
+            return {"status": "FAILED_CONFIRMED", "error": "INTERCEPT_PARCEL_DISABLED"}
         return await _post(self.base_url, "/tms/intercept_parcel",
                            {"tenant_id": tenant_id, "waybill_no": waybill_no,
-                            "idempotency_key": idempotency_key}, self._timeout_s)
+                            "idempotency_key": idempotency_key}, self._timeout_s, self._token)
 
     async def get_interception_status(self, *, tenant_id: str, waybill_no: str) -> dict:
         return await _post(self.base_url, "/tms/get_interception_status",
-                           {"tenant_id": tenant_id, "waybill_no": waybill_no}, self._timeout_s)
+                           {"tenant_id": tenant_id, "waybill_no": waybill_no}, self._timeout_s, self._token)
 
     async def expedite_delivery(self, *, tenant_id: str, waybill_no: str, idempotency_key: str) -> dict:
+        if not self._expedite:
+            return {"status": "FAILED_CONFIRMED", "error": "EXPEDITE_DELIVERY_DISABLED"}
         return await _post(self.base_url, "/tms/expedite_delivery",
                            {"tenant_id": tenant_id, "waybill_no": waybill_no,
-                            "idempotency_key": idempotency_key}, self._timeout_s)
+                            "idempotency_key": idempotency_key}, self._timeout_s, self._token)
 
 
 class HttpFinance:
-    def __init__(self, base_url: str, *, timeout_s: float = 15.0) -> None:
+    def __init__(self, base_url: str, *, timeout_s: float = 15.0, writes_enabled: bool = False, token: str = "") -> None:
+        self.writes_enabled = writes_enabled
         self.base_url = base_url.rstrip("/")
         self._timeout_s = timeout_s
+        self._token = token
 
     async def get_refundable_balance(self, *, tenant_id: str, order_id: str) -> FinanceSnapshot:
         data = await _post(self.base_url, "/finance/get_refundable_balance",
-                           {"tenant_id": tenant_id, "order_id": order_id}, self._timeout_s)
+                           {"tenant_id": tenant_id, "order_id": order_id}, self._timeout_s, self._token)
         return FinanceSnapshot(**data)
 
     async def calculate_refund_amount(self, *, tenant_id: str, refund_request_id: str, order_id: str,
                                       items: list[dict], policy_decision_id: str, order_version: str) -> dict:
+        if not self.writes_enabled:
+            raise PermissionError("FINANCE_WRITES_DISABLED")
         return await _post(self.base_url, "/finance/calculate_refund_amount", {
             "tenant_id": tenant_id, "refund_request_id": refund_request_id, "order_id": order_id,
             "items": items, "policy_decision_id": policy_decision_id,
-            "order_version": order_version}, self._timeout_s)
+            "order_version": order_version}, self._timeout_s, self._token)
 
     async def execute_refund(self, *, tenant_id: str, refund_request_id: str, quote_id: str,
                              quote_hash: str, authorization_ref: str, idempotency_key: str,
-                             payload_hash: str) -> dict:
+                             payload_hash: str, order_id: str | None = None) -> dict:
+        if not self.writes_enabled:
+            return {"status": "FAILED_CONFIRMED", "error": "FINANCE_WRITES_DISABLED"}
         return await _post(self.base_url, "/finance/execute_refund", {
+            "order_id": order_id,
             "tenant_id": tenant_id, "refund_request_id": refund_request_id, "quote_id": quote_id,
             "quote_hash": quote_hash, "authorization_ref": authorization_ref,
-            "idempotency_key": idempotency_key, "payload_hash": payload_hash}, self._timeout_s)
+            "idempotency_key": idempotency_key, "payload_hash": payload_hash}, self._timeout_s, self._token)
 
     async def get_refund_status(self, *, tenant_id: str, refund_request_id: str) -> dict:
         return await _post(self.base_url, "/finance/get_refund_status",
-                           {"tenant_id": tenant_id, "refund_request_id": refund_request_id}, self._timeout_s)
+                           {"tenant_id": tenant_id, "refund_request_id": refund_request_id}, self._timeout_s, self._token)
 
     async def get_reconciliation_result(self, *, tenant_id: str, refund_request_id: str) -> dict:
         return await _post(self.base_url, "/finance/get_reconciliation_result",
-                           {"tenant_id": tenant_id, "refund_request_id": refund_request_id}, self._timeout_s)
+                           {"tenant_id": tenant_id, "refund_request_id": refund_request_id}, self._timeout_s, self._token)

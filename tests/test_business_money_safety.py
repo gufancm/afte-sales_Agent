@@ -78,7 +78,7 @@ async def test_duplicate_command_and_worker_restart_do_not_double_refund():
 
 
 @pytest.mark.asyncio
-async def test_expired_lease_requeues_exactly_once_and_keeps_idempotency():
+async def test_expired_lease_reconciles_without_redispatch():
     deps = _deps()
     cid = await deps.persistence.enqueue_command(
         tenant_id="tenant_demo", ticket_id="tk1", run_id="r1", action="REQUEST_REFUND_ONLY",
@@ -92,11 +92,14 @@ async def test_expired_lease_requeues_exactly_once_and_keeps_idempotency():
             command["lease_until"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
     reclaimed = await deps.persistence.reclaim_expired_commands(max_attempts=3)
     assert [record["command_id"] for record in reclaimed] == [cid]
-    assert deps.persistence.commands[0]["status"] == "PREPARED"
+    assert deps.persistence.commands[0]["status"] == "UNKNOWN"
     assert deps.persistence.commands[0]["attempt_count"] == 1
-    requeued = await deps.persistence.claim_next_command()
-    assert requeued["command_id"] == cid
-    assert requeued["idempotency_key"] == "refund:tenant_demo:tk1:o_1001"
+    assert await deps.persistence.claim_next_command() is None
+    assert await deps.persistence.reclaim_expired_commands() == []
+    assert len(deps.persistence.reconciliations) == 1
+    task = await deps.persistence.claim_due_reconciliation()
+    assert task["command_id"] == cid and task["reason"] == "LEASE_EXPIRED"
+    assert task["refund_request_id"] == "rr-1"
 
 
 @pytest.mark.asyncio

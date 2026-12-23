@@ -126,9 +126,14 @@ def build_write_tools(settings: Settings, *, use_memory: bool) -> WriteTools:
     from app.mcp.client import HttpFinance, HttpOMS, HttpTMS
     # HTTP 客户端超时略大于网关超时，确保先由网关判超时并记录（网关内部为权威超时）
     timeout_s = settings.mcp_tool_timeout_ms / 1000 + 5.0
-    return WriteTools(orders=HttpOMS(settings.oms_mcp_url, timeout_s=timeout_s),
-                      logistics=HttpTMS(settings.tms_mcp_url, timeout_s=timeout_s),
-                      finance=HttpFinance(settings.finance_mcp_url, timeout_s=timeout_s))
+    kwargs = dict(timeout_s=timeout_s, token=settings.mcp_service_token)
+    return WriteTools(
+        orders=HttpOMS(settings.oms_mcp_url, **kwargs,
+                       reship=settings.allow_write(settings.oms_mcp_url, settings.reshipment_writes_enabled)),
+        logistics=HttpTMS(settings.tms_mcp_url, **kwargs,
+                          intercept=settings.allow_write(settings.tms_mcp_url, settings.intercept_writes_enabled),
+                          expedite=settings.allow_write(settings.tms_mcp_url, settings.expedite_writes_enabled)),
+        finance=HttpFinance(settings.finance_mcp_url, **kwargs, writes_enabled=settings.http_finance_writes_allowed))
 
 
 def _build_embedder(settings: Settings):
@@ -166,8 +171,9 @@ def build_deps(settings: Settings) -> Deps:
                           max_concurrency=settings.mcp_tool_max_concurrency)
     read_toolkit = build_read_toolkit(write_tools, gateway)
 
-    llm = build_llm(settings)
-    llm_small = build_llm_small(settings)
+    violations = settings.startup_violations()
+    llm = None if violations else build_llm(settings)
+    llm_small = None if violations else build_llm_small(settings)
     prompts = load_prompts()
     retriever = _build_retriever(settings, session_factory, llm=llm, prompts=prompts)
     # 规则来自 policy/rules.json（与入库内容一致）；缺失时回退内置示例。

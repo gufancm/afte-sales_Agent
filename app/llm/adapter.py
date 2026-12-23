@@ -15,6 +15,8 @@ from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 from pydantic import BaseModel, ValidationError
 
 from app.config import Settings
+from app.llm.budget import current_allowance, usage_dict
+from app.observability import metrics as M
 from app.domain.canonical import canonical_json
 
 T = TypeVar("T", bound=BaseModel)
@@ -49,6 +51,7 @@ class LLMSettings:
     connect_timeout_seconds: float = 5.0
     safety_margin_tokens: int = 2048
     max_retries: int = 1
+    fallback_model: str = ""
     chat_token_param: str = "max_tokens"
     extra_body: dict[str, Any] | None = None
 
@@ -67,6 +70,7 @@ class LLMSettings:
             connect_timeout_seconds=s.llm_connect_timeout_ms / 1000,
             safety_margin_tokens=s.llm_safety_margin_tokens,
             max_retries=s.llm_max_retries,
+            fallback_model=s.llm_fallback_model.strip(),
             extra_body=_parse_extra_body(s.llm_extra_body),
         )
 
@@ -178,9 +182,10 @@ class OpenAICompatibleLLM:
         if hard <= 0 or self.count_tokens(messages) > hard:
             raise ContextBudgetExceeded("CONTEXT_BUDGET_EXCEEDED：先压缩 Memory/ContextBuilder")
 
-    async def _send_once(self, messages, schema_name, schema, streaming: bool = False):
+    async def _send_once(self, messages, schema_name, schema, streaming: bool = False, *, model=None):
+        model = model or self.s.model
         if self.s.api_style == "chat_completions":
-            kw: dict[str, Any] = {"model": self.s.model, "messages": messages,
+            kw: dict[str, Any] = {"model": model, "messages": messages,
                                   "stream": streaming, self.s.chat_token_param: self.s.max_output_tokens}
             if schema is not None and self.s.supports_json_schema:
                 kw["response_format"] = {"type": "json_schema",
@@ -193,7 +198,7 @@ class OpenAICompatibleLLM:
                 kw["extra_body"] = self.s.extra_body
             return await self.client.chat.completions.create(**kw)
 
-        kw = {"model": self.s.model, "input": messages,
+        kw = {"model": model, "input": messages,
               "max_output_tokens": self.s.max_output_tokens, "stream": streaming}
         if schema is not None and self.s.supports_json_schema:
             kw["text"] = {"format": {"type": "json_schema", "name": schema_name, "strict": True, "schema": schema}}
@@ -204,17 +209,33 @@ class OpenAICompatibleLLM:
         return await self.client.responses.create(**kw)
 
     async def _send(self, messages, schema_name, schema, streaming: bool = False):
-        for attempt in range(self.s.max_retries + 1):
+        allowance = current_allowance.get()
+        reserve = self.count_tokens(messages) + self.s.max_output_tokens
+        if schema and self.s.supports_json_schema:
+            reserve += self.count_tokens([{"content": canonical_json(schema)}])
+        models = [self.s.model] * (1 + max(0, self.s.max_retries))
+        if self.s.fallback_model and self.s.fallback_model != self.s.model:
+            models.append(self.s.fallback_model)
+        for attempt, model in enumerate(models):
+            if allowance is not None:
+                allowance.reserve(reserve)
+            if model != self.s.model:
+                M.MODEL_FALLBACK.inc()
             try:
-                return await self._send_once(messages, schema_name, schema, streaming)
-            except APIStatusError as exc:
-                retryable = exc.status_code == 429 or 500 <= exc.status_code <= 599
-                if not retryable or attempt >= self.s.max_retries:
+                response = await self._send_once(messages, schema_name, schema, streaming, model=model)
+            except (APIConnectionError, APIStatusError, httpx.TransportError, TimeoutError) as exc:
+                if isinstance(exc, APIStatusError) and exc.status_code not in (408, 429) and not (
+                    500 <= exc.status_code <= 599
+                ):
                     raise
-            except APIConnectionError:
-                if attempt >= self.s.max_retries:
+                if attempt + 1 == len(models):
                     raise
-            await asyncio.sleep(min(2.0, 0.3 * (2 ** attempt)))
+                if models[attempt + 1] == model:
+                    await asyncio.sleep(min(2.0, 0.3 * (2 ** attempt)))
+                continue
+            if allowance is not None and not streaming:
+                allowance.settle(reserve, usage_dict(response))
+            return response, model
         raise RuntimeError("unreachable")
 
     def _text(self, response) -> tuple[str, Any, Any]:
@@ -239,8 +260,9 @@ class OpenAICompatibleLLM:
         self.ensure_budget(messages)
         schema = provider_strict_schema(schema_model)
         started = time.perf_counter()
-        response = await self._send(messages, schema_model.__name__, schema)
-        raw, usage, finish = self._text(response)
+        response, model = await self._send(messages, schema_model.__name__, schema)
+        raw, _, finish = self._text(response)
+        usage = usage_dict(response)
         try:
             parsed = schema_model.model_validate_json(raw)
         except ValidationError as exc:
@@ -250,19 +272,21 @@ class OpenAICompatibleLLM:
                 {"role": "user", "content": "请仅修复 JSON 字段/类型。错误位置：" + locs},
             ]
             self.ensure_budget(repair)
-            rr = await self._send(repair, schema_model.__name__, schema)
-            raw, usage, finish = self._text(rr)
+            rr, model = await self._send(repair, schema_model.__name__, schema)
+            raw, _, finish = self._text(rr)
+            for key, value in usage_dict(rr).items():
+                usage[key] = usage.get(key, 0) + value
             parsed = schema_model.model_validate_json(raw)  # 二次失败直接抛出 -> 转人工
         latency_ms = int((time.perf_counter() - started) * 1000)
         audit = {
-            "model": self.s.model,
+            "model": model,
             "api_style": self.s.api_style,
             "extra_body": self.s.extra_body,
             "latency_ms": latency_ms,
             "prompt_version": prompt_version,
             "request_hash": "sha256:" + hashlib.sha256(canonical_json(messages).encode()).hexdigest(),
             "response_hash": "sha256:" + hashlib.sha256(raw.encode()).hexdigest(),
-            "usage": usage.model_dump() if usage is not None else None,
+            "usage": usage or None,
             "finish_reason": finish,
         }
         return parsed, audit
@@ -272,18 +296,19 @@ class OpenAICompatibleLLM:
         """纯文本补全（非结构化）。用于只读答复的措辞润色等场景。"""
         self.ensure_budget(messages)
         started = time.perf_counter()
-        response = await self._send(messages, None, None)
-        raw, usage, finish = self._text(response)
+        response, model = await self._send(messages, None, None)
+        raw, _, finish = self._text(response)
+        usage = usage_dict(response)
         latency_ms = int((time.perf_counter() - started) * 1000)
         audit = {
-            "model": self.s.model,
+            "model": model,
             "api_style": self.s.api_style,
             "extra_body": self.s.extra_body,
             "latency_ms": latency_ms,
             "prompt_version": prompt_version,
             "request_hash": "sha256:" + hashlib.sha256(canonical_json(messages).encode()).hexdigest(),
             "response_hash": "sha256:" + hashlib.sha256(raw.encode()).hexdigest(),
-            "usage": usage.model_dump() if usage is not None else None,
+            "usage": usage or None,
             "finish_reason": finish,
         }
         return raw, audit
@@ -291,7 +316,7 @@ class OpenAICompatibleLLM:
     async def stream_text(self, *, messages: list[dict[str, Any]],
                           prompt_version: str) -> AsyncIterator[str]:
         self.ensure_budget(messages)
-        stream = await self._send(messages, None, None, streaming=True)
+        stream, _ = await self._send(messages, None, None, streaming=True)
         async for event in stream:
             if self.s.api_style == "chat_completions":
                 if event.choices:
@@ -322,6 +347,8 @@ def build_llm_small(settings: Settings) -> OpenAICompatibleLLM | None:
         return None
     small = settings.model_copy(update={
         "llm_model": settings.llm_model_small,
+        "llm_fallback_model": settings.llm_model if not settings.llm_small_base_url
+        or settings.llm_small_base_url == settings.llm_base_url else "",
         "llm_base_url": settings.llm_small_base_url or settings.llm_base_url,
         "llm_api_key": settings.llm_small_api_key or settings.llm_api_key,
         "llm_max_output_tokens": settings.llm_small_max_output_tokens or settings.llm_max_output_tokens,
